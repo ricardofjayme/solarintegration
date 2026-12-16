@@ -1032,4 +1032,108 @@ class SolarCryptoAndParserTest {
     assertEquals(480.2, monthlyMap["2026-11"] ?: 0.0, 0.001)
     assertEquals(235.1, monthlyMap["2026-12"] ?: 0.0, 0.001)
   }
+
+  @Test
+  fun hoymiles_parsePowerByDayProtobuf_extracts_hhmm_watts_from_real_payload() {
+    val hex =
+      "0a0530303a30300a0530313a30300a0530323a30300a0530333a30300a0530343a3030" +
+        "0a0530353a30300a0530353a33300a0530353a34350a0530363a30300a0530363a3135" +
+        "0a0530363a33300a0530363a34350a0530373a30300a0530373a31350a0530373a3330" +
+        "0a0530373a34350a0530383a30300a0530383a31350a0530383a33300a0530383a3435" +
+        "0a0530393a30300a0530393a31350a0530393a33300a0530393a34350a0531303a3030" +
+        "0a0531303a31350a0531303a33300a0531303a34350a0531313a30300a0531313a3135" +
+        "0a0531313a33300a0531313a34350a0531323a30300a0531323a31350a0531323a3330" +
+        "0a0531323a34350a0531333a30300a0531333a31350a0531333a33300a0531333a3435" +
+        "0a0531343a30300a0531343a31350a0531343a33300a0531343a34350a0531353a3030" +
+        "0a0531353a31350a0531353a33300a0531353a34350a0531363a30300a0531363a3135" +
+        "0a0531363a33300a0531363a34350a0531373a30300a0531373a31350a0531373a3330" +
+        "12c7030a0a677269645f706f77657212b8030000000000000000000000000000000000" +
+        "0000000000000000000000000000000000000000000000000000000000000000000000" +
+        "008039400000004033334c400000006066e64c40000000a0999952400000000000c066" +
+        "40000000a099e963400000006066865a400000000000306f4000000040336b73400000" +
+        "004033f367400000004033935b400000000000f87240000000c0cc0470400000000000" +
+        "f07a40000000a099a18540000000a09971894000000000008c824000000040337b7d40" +
+        "000000c0cc2c894000000060668c90400000004033ab8f400000004033439740000000" +
+        "a0991d8640000000c0cc11a04000000000001e9c400000000000bc97400000000000cc" +
+        "8840000000606608a2400000006066d2ad400000006066389f4000000040334ea44000" +
+        "00004033a5aa40000000a099839240000000403383a1400000000000e0654000000060" +
+        "66e64e40000000c0cc4c5440000000c0cc6c6a4000000060669e86400000004033238e" +
+        "400000006066367840000000606602834000000000000078400000006066928f400000" +
+        "004033c3834000000000007c86400000006066fa804000000000006072400000000000" +
+        "d06c401a0a323032362d31322d3136"
+    val bytes = hex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+
+    val parsed = com.example.data.remote.HoymilesProtobufParser.parsePowerByDayProtobuf(bytes)
+
+    assertEquals(55, parsed.size)
+    assertEquals(0.0, parsed["00:00"] ?: -1.0, 0.001)
+    assertEquals(0.0, parsed["05:00"] ?: -1.0, 0.001)
+    assertEquals(25.5, parsed["05:30"] ?: 0.0, 0.001)
+    assertEquals(56.4, parsed["05:45"] ?: 0.0, 0.05)
+    assertEquals(230.5, parsed["17:30"] ?: 0.0, 0.05)
+    assertNull(parsed["2026-12-16"])
+  }
+
+  @Test
+  fun hyxi_extractHourlyPowerWMap_parses_timePoint_and_yield_in_watts() {
+    val gson = NetworkClients.createApiGson()
+    val saoPaulo = java.time.ZoneId.of("America/Sao_Paulo")
+    val ts0600 = java.time.LocalDateTime.of(2026, 12, 16, 6, 0).atZone(saoPaulo).toEpochSecond()
+    val ts0605 = java.time.LocalDateTime.of(2026, 12, 16, 6, 5).atZone(saoPaulo).toEpochSecond()
+    val ts1230 = java.time.LocalDateTime.of(2026, 12, 16, 12, 30).atZone(saoPaulo).toEpochSecond()
+    val tsPrevDay = java.time.LocalDateTime.of(2026, 12, 15, 23, 55).atZone(saoPaulo).toEpochSecond()
+
+    val json =
+      """
+      {
+        "code": "200",
+        "success": true,
+        "data": {
+          "statistics": null,
+          "timePoint": [$tsPrevDay, $ts0600, $ts0605, $ts1230],
+          "timeZone": "America/Sao_Paulo",
+          "yield": [15.0, 120.5, 145.0, 2480.2]
+        }
+      }
+      """.trimIndent()
+    val resp = gson.fromJson(json, HyxiPlantEnergyStatisticsResponse::class.java)
+    val hourly = resp.extractHourlyPowerWMap(targetDateIso = "2026-12-16", gson = gson)
+
+    assertEquals(3, hourly.size)
+    assertNull(hourly["23:55"])
+    assertEquals(120.5, hourly["06:00"] ?: 0.0, 0.001)
+    assertEquals(145.0, hourly["06:05"] ?: 0.0, 0.001)
+    assertEquals(2480.2, hourly["12:30"] ?: 0.0, 0.001)
+  }
+
+  @Test
+  fun mergeIntradayPowerSeries_aligns_buckets_and_sums_total_power() {
+    val hoymiles = mapOf("06:00" to 200.0, "06:15" to 350.0, "07:00" to 900.0)
+    val hyxi = mapOf("06:00" to 100.0, "06:05" to 140.0, "06:10" to 120.0, "06:30" to 400.0)
+
+    val series =
+      com.example.data.repository.SolarRepository.mergeIntradayPowerSeries(
+        dateIso = "2026-12-16",
+        hoymilesByTime = hoymiles,
+        hyxiByTime = hyxi,
+        updatedAtMillis = 123456L,
+      )
+
+    assertEquals("2026-12-16", series.dateIso)
+    assertEquals(123456L, series.updatedAtMillis)
+    assertEquals(listOf("06:00", "06:15", "06:30", "07:00"), series.points.map { it.timeLabel })
+
+    val p0600 = series.points[0]
+    assertEquals(200.0, p0600.hoymilesPowerW, 0.001)
+    assertEquals(120.0, p0600.hyxiPowerW, 0.001) // avg(100, 140, 120)
+    assertEquals(320.0, p0600.totalPowerW, 0.001)
+
+    val p0630 = series.points[2]
+    assertEquals(0.0, p0630.hoymilesPowerW, 0.001)
+    assertEquals(400.0, p0630.hyxiPowerW, 0.001)
+    assertEquals(400.0, p0630.totalPowerW, 0.001)
+
+    val labels = com.example.ui.components.buildIntradayXAxisLabels(series.points)
+    assertEquals(listOf("06:00", "06:15", "06:30", "07:00"), labels)
+  }
 }

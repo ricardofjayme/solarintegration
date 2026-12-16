@@ -31,6 +31,21 @@ data class PlantSnapshot(
   val errorMessage: String? = null,
 )
 
+data class IntradayPowerPoint(
+  val timeLabel: String,
+  val minuteOfDay: Int,
+  val hoymilesPowerW: Double,
+  val hyxiPowerW: Double,
+) {
+  val totalPowerW: Double get() = hoymilesPowerW + hyxiPowerW
+}
+
+data class IntradayPowerSeries(
+  val dateIso: String = "",
+  val points: List<IntradayPowerPoint> = emptyList(),
+  val updatedAtMillis: Long = 0L,
+)
+
 data class SolarDashboardUiState(
   val isRefreshing: Boolean = false,
   val syncStatus: SyncStatus = SyncStatus.Idle,
@@ -42,6 +57,7 @@ data class SolarDashboardUiState(
   val hyxi: PlantSnapshot = PlantSnapshot(),
   val latestReading: SolarReadingEntity? = null,
   val history: List<SolarReadingEntity> = emptyList(),
+  val intradayPower: IntradayPowerSeries = IntradayPowerSeries(),
   val selectedPeriodGranularity: PeriodGranularity = PeriodGranularity.DAY,
   val selectedMonthIso: String = "",
   val selectedYearIso: String = "",

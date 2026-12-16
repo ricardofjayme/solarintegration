@@ -16,6 +16,7 @@ import com.example.data.remote.HoymilesDateDataRequest
 import com.example.data.remote.HoymilesEqHistoryRequest
 import com.example.data.remote.HoymilesJsonHistoryParser
 import com.example.data.remote.HoymilesLoginRequest
+import com.example.data.remote.HoymilesPowerByDayRequest
 import com.example.data.remote.HoymilesPreInspRequest
 import com.example.data.remote.HoymilesProtobufHistoryRequest
 import com.example.data.remote.HoymilesProtobufParser
@@ -32,6 +33,8 @@ import com.example.data.remote.HyxiPwdLoginPlainPayload
 import com.example.data.remote.HyxiPwdLoginResponse
 import com.example.data.remote.HyxiQueryPlantResponse
 import com.example.data.remote.NetworkClients
+import com.example.ui.IntradayPowerPoint
+import com.example.ui.IntradayPowerSeries
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -43,6 +46,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import retrofit2.HttpException
@@ -102,6 +108,8 @@ class SolarRepository(
     energyPeriodDao.observePeriodsByGranularity(PeriodGranularity.MONTH.storageKey)
   val yearlyPeriods: Flow<List<EnergyPeriodEntity>> =
     energyPeriodDao.observePeriodsByGranularity(PeriodGranularity.YEAR.storageKey)
+  private val _intradayPowerSeries = MutableStateFlow(IntradayPowerSeries())
+  val intradayPowerSeries: StateFlow<IntradayPowerSeries> = _intradayPowerSeries.asStateFlow()
   val credentialsFlow = credentialsStore.credentialsFlow
 
   fun getCredentials(): SolarCredentials = credentialsStore.getCredentials()
@@ -172,6 +180,7 @@ class SolarRepository(
     readingDao.clearAll()
     energyPeriodDao.clearAll()
     dailyHistoryDao.clearAll()
+    _intradayPowerSeries.value = IntradayPowerSeries()
     credentialsStore.setLastHistoryBackfillMillis(0L)
     credentialsStore.setInitialBackfill2022Completed(false)
   }
@@ -249,6 +258,12 @@ class SolarRepository(
           )
         readingDao.insertReading(entity)
         upsertIncrementalPeriods(hoymilesOk = hoymilesOk, hyxiOk = hyxiOk, nowMillis = nowMillis)
+        refreshIntradayPowerSeries(
+          credentials = credentials,
+          fetchHoymiles = hoymilesOk != null,
+          fetchHyxi = hyxiOk != null,
+          nowMillis = nowMillis,
+        )
         entity
       } else {
         null
@@ -259,6 +274,107 @@ class SolarRepository(
       hyxi = hyxiResult,
       savedReading = savedReading,
     )
+  }
+
+  private suspend fun refreshIntradayPowerSeries(
+    credentials: SolarCredentials,
+    fetchHoymiles: Boolean,
+    fetchHyxi: Boolean,
+    nowMillis: Long,
+  ) = coroutineScope {
+    val todayIso = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(nowMillis))
+    val hoymilesDeferred = async {
+      if (fetchHoymiles && credentials.isHoymilesConfigured) {
+        fetchHoymilesIntradayPower(credentials, todayIso)
+      } else {
+        null
+      }
+    }
+    val hyxiDeferred = async {
+      if (fetchHyxi && credentials.isHyxiConfigured) {
+        fetchHyxiIntradayPower(credentials, todayIso)
+      } else {
+        null
+      }
+    }
+
+    val hMap = hoymilesDeferred.await()
+    val xMap = hyxiDeferred.await()
+    if (hMap != null || xMap != null) {
+      _intradayPowerSeries.value =
+        mergeIntradayPowerSeries(
+          dateIso = todayIso,
+          hoymilesByTime = hMap.orEmpty(),
+          hyxiByTime = xMap.orEmpty(),
+          updatedAtMillis = nowMillis,
+        )
+    }
+  }
+
+  private suspend fun fetchHoymilesIntradayPower(
+    credentials: SolarCredentials,
+    dateIso: String,
+  ): Map<String, Double>? {
+    val stationId = credentials.hoymilesStationId.trim().toLongOrNull() ?: return null
+    return try {
+      var token = getOrLoginHoymilesToken(credentials, forceRefresh = false)
+      var resp =
+        networkClients.hoymilesApiService.countPowerByDay(
+          token = token,
+          request = HoymilesPowerByDayRequest(sid = stationId, date = dateIso, pbVer = 1, tpp = 1),
+        )
+      var bytes = if (resp.isSuccessful) resp.body()?.bytes() else null
+      if (resp.code() == 401 || (bytes != null && bytes.isEmpty())) {
+        token = getOrLoginHoymilesToken(credentials, forceRefresh = true)
+        resp =
+          networkClients.hoymilesApiService.countPowerByDay(
+            token = token,
+            request = HoymilesPowerByDayRequest(sid = stationId, date = dateIso, pbVer = 1, tpp = 1),
+          )
+        bytes = if (resp.isSuccessful) resp.body()?.bytes() else null
+      }
+      if (resp.isSuccessful && bytes != null) {
+        HoymilesProtobufParser.parsePowerByDayProtobuf(bytes)
+      } else {
+        null
+      }
+    } catch (ce: CancellationException) {
+      throw ce
+    } catch (_: Exception) {
+      null
+    }
+  }
+
+  private suspend fun fetchHyxiIntradayPower(
+    credentials: SolarCredentials,
+    dateIso: String,
+  ): Map<String, Double>? {
+    return try {
+      val service = networkClients.getHyxiApiService(credentials.hyxiBaseUrl)
+      ensureHyxiToken(service = service, credentials = credentials, forceRefresh = false)
+      val plantId =
+        networkClients.hyxiAuthContext.lastPlantId?.trim()?.takeIf { it.isNotBlank() }
+          ?: return null
+      val (parsed, _) =
+        executeHyxiStat(
+          service = service,
+          credentials = credentials,
+          plantId = plantId,
+          timeType = "1",
+          startTime = dateIso,
+          content = 1,
+        )
+      val body = parsed.body
+      if (parsed.isHttpOk && body != null && body.isSuccessful()) {
+        body.extractHourlyPowerWMap(targetDateIso = dateIso, gson = networkClients.apiGson)
+      } else {
+        null
+      }
+    } catch (ce: CancellationException) {
+      throw ce
+    } catch (_: Exception) {
+      null
+    }
   }
 
   private data class SourceSeriesResult(
@@ -987,9 +1103,10 @@ class SolarRepository(
     plantId: String,
     timeType: String,
     startTime: String,
+    content: Int = 2,
   ): Pair<ParsedHyxiResponse<HyxiPlantEnergyStatisticsResponse>, String> {
     fun makeBody(): RequestBody {
-      val rawJson = """{"plantId":"$plantId","timeType":"$timeType","startTime":"$startTime","content":2}"""
+      val rawJson = """{"plantId":"$plantId","timeType":"$timeType","startTime":"$startTime","content":$content}"""
       return rawJson.toRequestBody("application/json; charset=utf-8".toMediaType())
     }
 
@@ -1977,6 +2094,58 @@ class SolarRepository(
       val yesterdayCal = (todayCal.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, -1) }
       val yesterdayIso = sdf.format(yesterdayCal.time)
       return yesterdayIso to todayIso
+    }
+
+    fun mergeIntradayPowerSeries(
+      dateIso: String,
+      hoymilesByTime: Map<String, Double>,
+      hyxiByTime: Map<String, Double>,
+      updatedAtMillis: Long = System.currentTimeMillis(),
+    ): IntradayPowerSeries {
+      fun parseBucket(hhmm: String): Int? {
+        val parts = hhmm.split(":")
+        val h = parts.getOrNull(0)?.toIntOrNull() ?: return null
+        val m = parts.getOrNull(1)?.toIntOrNull() ?: return null
+        if (h !in 0..23 || m !in 0..59) return null
+        val totalMin = h * 60 + m
+        return (totalMin / 15) * 15
+      }
+
+      fun formatBucket(minuteOfDay: Int): String {
+        val h = minuteOfDay / 60
+        val m = minuteOfDay % 60
+        return "${h.toString().padStart(2, '0')}:${m.toString().padStart(2, '0')}"
+      }
+
+      val hAccumulator = mutableMapOf<Int, MutableList<Double>>()
+      for ((timeStr, powerW) in hoymilesByTime) {
+        val bucket = parseBucket(timeStr) ?: continue
+        hAccumulator.getOrPut(bucket) { mutableListOf() }.add(powerW.coerceAtLeast(0.0))
+      }
+
+      val xAccumulator = mutableMapOf<Int, MutableList<Double>>()
+      for ((timeStr, powerW) in hyxiByTime) {
+        val bucket = parseBucket(timeStr) ?: continue
+        xAccumulator.getOrPut(bucket) { mutableListOf() }.add(powerW.coerceAtLeast(0.0))
+      }
+
+      val allSlots = (hAccumulator.keys + xAccumulator.keys).toSortedSet()
+      val points =
+        allSlots.map { slot ->
+          val hAvg = hAccumulator[slot]?.let { list -> list.sum() / list.size } ?: 0.0
+          val xAvg = xAccumulator[slot]?.let { list -> list.sum() / list.size } ?: 0.0
+          IntradayPowerPoint(
+            timeLabel = formatBucket(slot),
+            minuteOfDay = slot,
+            hoymilesPowerW = hAvg,
+            hyxiPowerW = xAvg,
+          )
+        }
+      return IntradayPowerSeries(
+        dateIso = dateIso,
+        points = points,
+        updatedAtMillis = updatedAtMillis,
+      )
     }
   }
 }

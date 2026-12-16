@@ -156,7 +156,10 @@ fun DashboardScreen(
         }
 
         item(key = "trend_chart") {
-          SolarTrendChartCard(readings = uiState.history)
+          SolarTrendChartCard(
+            intradayPower = uiState.intradayPower,
+            isRefreshing = uiState.isRefreshing,
+          )
         }
 
         item(key = "history_header") {

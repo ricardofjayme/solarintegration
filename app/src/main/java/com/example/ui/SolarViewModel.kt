@@ -95,22 +95,27 @@ class SolarViewModel(private val repository: SolarRepository) : ViewModel() {
     val isRefreshing: Boolean,
     val hoymilesOutcome: PlantFetchOutcome?,
     val hyxiOutcome: PlantFetchOutcome?,
+    val intradayPower: IntradayPowerSeries,
   )
 
   private val liveBundleFlow: Flow<LiveBundle> =
     combine(
-      repository.allReadings,
-      repository.credentialsFlow,
+      combine(
+        repository.allReadings,
+        repository.credentialsFlow,
+        repository.intradayPowerSeries,
+      ) { readings, credentials, intraday -> Triple(readings, credentials, intraday) },
       isRefreshingFlow,
       lastHoymilesOutcome,
       lastHyxiOutcome,
-    ) { readings, credentials, isRefreshing, hoymilesOutcome, hyxiOutcome ->
+    ) { base, isRefreshing, hoymilesOutcome, hyxiOutcome ->
       LiveBundle(
-        readings = readings,
-        credentials = credentials,
+        readings = base.first,
+        credentials = base.second,
         isRefreshing = isRefreshing,
         hoymilesOutcome = hoymilesOutcome,
         hyxiOutcome = hyxiOutcome,
+        intradayPower = base.third,
       )
     }
 
@@ -401,6 +406,7 @@ class SolarViewModel(private val repository: SolarRepository) : ViewModel() {
       hyxi = hyxiSnapshot,
       latestReading = latest,
       history = readings,
+      intradayPower = live.intradayPower,
       selectedPeriodGranularity = periods.granularity,
       selectedMonthIso = periods.selectedMonthIso,
       selectedYearIso = periods.selectedYearIso,

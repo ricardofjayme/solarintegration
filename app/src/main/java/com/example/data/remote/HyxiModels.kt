@@ -297,6 +297,36 @@ data class HyxiPlantEnergyStatisticsResponse(
     return result.entries.sortedBy { it.key }.associateTo(LinkedHashMap()) { it.key to it.value }
   }
 
+  fun extractHourlyPowerWMap(
+    targetDateIso: String? = null,
+    gson: Gson = Gson(),
+  ): Map<String, Double> {
+    val target = unwrapPayloadTarget() ?: return emptyMap()
+    if (!target.isJsonObject) return emptyMap()
+    val payload =
+      runCatching { gson.fromJson(target, HyxiStatDataPayload::class.java) }.getOrNull()
+        ?: return emptyMap()
+    val timePoints = payload.timePoint ?: return emptyMap()
+    val yields = payload.yield ?: return emptyMap()
+    val count = minOf(timePoints.size, yields.size)
+    if (count == 0) return emptyMap()
+
+    val tzId = payload.timeZone?.trim()?.takeIf { it.isNotEmpty() } ?: "America/Sao_Paulo"
+    val result = LinkedHashMap<String, Double>()
+    for (i in 0 until count) {
+      val ts = timePoints[i] ?: continue
+      val powerW = yields[i] ?: continue
+      if (powerW.isNaN() || powerW.isInfinite()) continue
+      if (!targetDateIso.isNullOrBlank()) {
+        val itemDate = formatUnixTimestamp(ts, tzId, "yyyy-MM-dd")
+        if (itemDate != targetDateIso) continue
+      }
+      val hm = formatUnixTimestamp(ts, tzId, "HH:mm") ?: continue
+      result[hm] = powerW.coerceAtLeast(0.0)
+    }
+    return result.entries.sortedBy { it.key }.associateTo(LinkedHashMap()) { it.key to it.value }
+  }
+
   fun extractKwhMap(
     granularity: com.example.data.local.PeriodGranularity,
     fallbackYearMonth: String? = null,

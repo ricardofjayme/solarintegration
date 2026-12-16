@@ -31,6 +31,12 @@ interface HoymilesApiService {
     @Body request: HoymilesProtobufHistoryRequest,
   ): Response<ResponseBody>
 
+  @POST("pvm-data/api/0/station/data/count_power_by_day")
+  suspend fun countPowerByDay(
+    @Header("Authorization") token: String,
+    @Body request: HoymilesPowerByDayRequest,
+  ): Response<ResponseBody>
+
   companion object {
     const val BASE_URL = "https://neapi.hoymiles.com/"
   }

@@ -431,9 +431,17 @@ data class HoymilesProtobufHistoryRequest(
   @SerializedName("pb_ver") val pbVer: Int = 1,
 )
 
+data class HoymilesPowerByDayRequest(
+  @SerializedName("sid") val sid: Long,
+  @SerializedName("date") val date: String,
+  @SerializedName("pb_ver") val pbVer: Int = 1,
+  @SerializedName("tpp") val tpp: Int = 1,
+)
+
 object HoymilesProtobufParser {
   private val PV_EQ_BYTES = byteArrayOf(0x70, 0x76, 0x5F, 0x65, 0x71)
   private val EQ_BYTES = byteArrayOf(0x5F, 0x65, 0x71)
+  private val GRID_POWER_BYTES = "grid_power".toByteArray(Charsets.US_ASCII)
 
   fun parseMonthlyProtobuf(bytes: ByteArray, yearMonth: String): Map<String, Double> {
     return parseProtobufSeries(bytes, yearMonth, PeriodGranularity.DAY)
@@ -441,6 +449,96 @@ object HoymilesProtobufParser {
 
   fun parseAnnualProtobuf(bytes: ByteArray, yearStr: String): Map<String, Double> {
     return parseProtobufSeries(bytes, yearStr, PeriodGranularity.MONTH)
+  }
+
+  /**
+   * Parses protobuf payload from `count_power_by_day` (`HH:mm` labels + `grid_power` packed doubles in W).
+   */
+  fun parsePowerByDayProtobuf(bytes: ByteArray): Map<String, Double> {
+    val result = LinkedHashMap<String, Double>()
+    if (bytes.isEmpty()) return result
+
+    val seriesIndex = findBytes(bytes, GRID_POWER_BYTES)
+    if (seriesIndex == -1) return result
+
+    val timeLabels = mutableListOf<String>()
+    var i = 0
+    while (i < seriesIndex) {
+      val tag = bytes[i].toInt() and 0xFF
+      if (tag == 0x0A) {
+        i++
+        if (i < seriesIndex) {
+          val (len, strStart) = readVarint(bytes, i)
+          i = strStart
+          if (i + len <= seriesIndex && len in 4..8) {
+            val raw = String(bytes, i, len, Charsets.UTF_8).trim()
+            val normalizedTime = normalizeHourMinute(raw)
+            if (normalizedTime != null) {
+              timeLabels.add(normalizedTime)
+            }
+            i += len
+            continue
+          }
+        }
+      }
+      i++
+    }
+
+    val valuesList = mutableListOf<Double>()
+    var searchStart = seriesIndex + GRID_POWER_BYTES.size
+    while (searchStart < bytes.size) {
+      val tag = bytes[searchStart].toInt() and 0xFF
+      if (tag == 0x1A) break
+      if (tag == 0x11) {
+        searchStart++
+        if (searchStart + 8 <= bytes.size) {
+          val buffer =
+            java.nio.ByteBuffer.wrap(bytes, searchStart, 8)
+              .order(java.nio.ByteOrder.LITTLE_ENDIAN)
+          val v = buffer.double
+          valuesList.add(if (!v.isNaN() && !v.isInfinite()) v.coerceAtLeast(0.0) else 0.0)
+          searchStart += 8
+        } else {
+          break
+        }
+      } else if (tag == 0x12 && searchStart + 1 < bytes.size) {
+        searchStart++
+        val (packedLen, dataStart) = readVarint(bytes, searchStart)
+        if (packedLen > 0 && packedLen % 8 == 0 && dataStart + packedLen <= bytes.size) {
+          searchStart = dataStart
+          val endOffset = searchStart + packedLen
+          var offset = searchStart
+          while (offset + 8 <= endOffset) {
+            val buffer =
+              java.nio.ByteBuffer.wrap(bytes, offset, 8)
+                .order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            val v = buffer.double
+            valuesList.add(if (!v.isNaN() && !v.isInfinite()) v.coerceAtLeast(0.0) else 0.0)
+            offset += 8
+          }
+          searchStart = endOffset
+          break
+        } else {
+          searchStart++
+        }
+      } else {
+        searchStart++
+      }
+    }
+
+    val count = minOf(timeLabels.size, valuesList.size)
+    for (idx in 0 until count) {
+      result[timeLabels[idx]] = valuesList[idx]
+    }
+    return result
+  }
+
+  private fun normalizeHourMinute(raw: String): String? {
+    val match = Regex("""^(\d{1,2}):(\d{2})(?::\d{2})?$""").find(raw) ?: return null
+    val h = match.groupValues[1].toIntOrNull() ?: return null
+    val m = match.groupValues[2].toIntOrNull() ?: return null
+    if (h !in 0..23 || m !in 0..59) return null
+    return "${h.toString().padStart(2, '0')}:${m.toString().padStart(2, '0')}"
   }
 
   fun readVarint(bytes: ByteArray, startOffset: Int): Pair<Int, Int> {
