@@ -1,0 +1,6 @@
+{
+  "name": "SolarSync",
+  "description": "Monitoramento centralizado e offline-first de geração solar Hoymiles (S-Miles Cloud v3) e HYXI (HYXI Cloud Open API).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
