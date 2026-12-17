@@ -7,6 +7,7 @@ import com.example.data.local.DailyHistoryEntity
 import com.example.data.local.EnergyPeriodEntity
 import com.example.data.local.PeriodGranularity
 import com.example.data.local.SolarReadingEntity
+import com.example.data.preferences.InsightsDateRange
 import com.example.data.preferences.SolarCredentials
 import com.example.data.repository.PlantFetchOutcome
 import com.example.data.repository.SolarRepository
@@ -96,6 +97,7 @@ class SolarViewModel(private val repository: SolarRepository) : ViewModel() {
     val hoymilesOutcome: PlantFetchOutcome?,
     val hyxiOutcome: PlantFetchOutcome?,
     val intradayPower: IntradayPowerSeries,
+    val insightsDateRange: InsightsDateRange,
   )
 
   private val liveBundleFlow: Flow<LiveBundle> =
@@ -104,18 +106,23 @@ class SolarViewModel(private val repository: SolarRepository) : ViewModel() {
         repository.allReadings,
         repository.credentialsFlow,
         repository.intradayPowerSeries,
-      ) { readings, credentials, intraday -> Triple(readings, credentials, intraday) },
+        repository.insightsDateRangeFlow,
+      ) { readings, credentials, intraday, insightsRange ->
+        listOf(readings, credentials, intraday, insightsRange)
+      },
       isRefreshingFlow,
       lastHoymilesOutcome,
       lastHyxiOutcome,
     ) { base, isRefreshing, hoymilesOutcome, hyxiOutcome ->
+      @Suppress("UNCHECKED_CAST")
       LiveBundle(
-        readings = base.first,
-        credentials = base.second,
+        readings = base[0] as List<SolarReadingEntity>,
+        credentials = base[1] as SolarCredentials,
         isRefreshing = isRefreshing,
         hoymilesOutcome = hoymilesOutcome,
         hyxiOutcome = hyxiOutcome,
-        intradayPower = base.third,
+        intradayPower = base[2] as IntradayPowerSeries,
+        insightsDateRange = base[3] as InsightsDateRange,
       )
     }
 
@@ -126,7 +133,11 @@ class SolarViewModel(private val repository: SolarRepository) : ViewModel() {
       .stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5_000),
-        initialValue = SolarDashboardUiState(credentials = repository.getCredentials()),
+        initialValue =
+          SolarDashboardUiState(
+            credentials = repository.getCredentials(),
+            insightsDateRange = repository.getInsightsDateRange(),
+          ),
       )
 
   init {
@@ -300,6 +311,10 @@ class SolarViewModel(private val repository: SolarRepository) : ViewModel() {
     }
   }
 
+  fun saveInsightsDateRange(range: InsightsDateRange) {
+    repository.saveInsightsDateRange(range)
+  }
+
   fun clearHistory() {
     viewModelScope.launch {
       repository.clearHistory()
@@ -425,6 +440,7 @@ class SolarViewModel(private val repository: SolarRepository) : ViewModel() {
       historySyncDiagnostic = periods.syncDiagnostic,
       lastHistoryBackfillMillis = repository.getLastHistoryBackfillMillis(),
       isInitialBackfillCompleted = repository.isInitialBackfill2022Completed(),
+      insightsDateRange = live.insightsDateRange,
     )
   }
 

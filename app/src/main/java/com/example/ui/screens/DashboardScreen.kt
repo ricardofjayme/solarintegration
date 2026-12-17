@@ -60,6 +60,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.local.PeriodGranularity
+import com.example.data.preferences.InsightsDateRange
 import com.example.ui.PlantSnapshot
 import com.example.ui.SolarDashboardUiState
 import com.example.ui.SyncStatus
@@ -82,6 +83,7 @@ fun DashboardScreen(
   onPreviousPeriod: () -> Unit,
   onNextPeriod: () -> Unit,
   onOpenSettings: () -> Unit,
+  onSaveInsightsDateRange: (InsightsDateRange) -> Unit,
   modifier: Modifier = Modifier,
 ) {
   PullToRefreshBox(
@@ -162,9 +164,11 @@ fun DashboardScreen(
             dailyPeriods = uiState.dailyPeriods,
             monthlyPeriods = uiState.monthlyPeriods,
             yearlyPeriods = uiState.yearlyPeriods,
+            insightsDateRange = uiState.insightsDateRange,
             hasCredentials = uiState.credentials.hasAnyConfigured,
             onOpenSettings = onOpenSettings,
             onSyncHistory = onSyncHistoricalPeriods,
+            onSaveInsightsDateRange = onSaveInsightsDateRange,
           )
         }
 

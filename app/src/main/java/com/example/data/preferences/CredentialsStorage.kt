@@ -55,6 +55,12 @@ interface CredentialsStore {
   fun getHyxiCooldownUntilMillis(): Long
 
   fun setHyxiCooldownUntilMillis(untilMillis: Long)
+
+  val insightsDateRangeFlow: StateFlow<InsightsDateRange>
+
+  fun getInsightsDateRange(): InsightsDateRange
+
+  fun saveInsightsDateRange(range: InsightsDateRange)
 }
 
 class EncryptedCredentialsStorage(context: Context) : CredentialsStore {
@@ -63,7 +69,30 @@ class EncryptedCredentialsStorage(context: Context) : CredentialsStore {
   private val _credentialsFlow = MutableStateFlow(readFromPrefsWithSecretFallback())
   override val credentialsFlow: StateFlow<SolarCredentials> = _credentialsFlow.asStateFlow()
 
+  private val _insightsDateRangeFlow = MutableStateFlow(readInsightsDateRangeFromPrefs())
+  override val insightsDateRangeFlow: StateFlow<InsightsDateRange> = _insightsDateRangeFlow.asStateFlow()
+
   override fun getCredentials(): SolarCredentials = _credentialsFlow.value
+
+  override fun getInsightsDateRange(): InsightsDateRange = _insightsDateRangeFlow.value
+
+  override fun saveInsightsDateRange(range: InsightsDateRange) {
+    val startClean = sanitizeIsoDate(range.startDateIso)
+    val endClean = sanitizeIsoDate(range.endDateIso)
+    val sanitized =
+      InsightsDateRange(
+        startDateIso = startClean,
+        endDateIso = if (range.useTodayAsEnd) null else endClean,
+        useTodayAsEnd = range.useTodayAsEnd || endClean == null,
+      )
+    sharedPreferences
+      .edit()
+      .putString(KEY_INSIGHTS_START_DATE, sanitized.startDateIso ?: "")
+      .putString(KEY_INSIGHTS_END_DATE, sanitized.endDateIso ?: "")
+      .putBoolean(KEY_INSIGHTS_USE_TODAY_END, sanitized.useTodayAsEnd)
+      .apply()
+    _insightsDateRangeFlow.value = sanitized
+  }
 
   override fun saveCredentials(credentials: SolarCredentials) {
     val sanitized =
@@ -225,6 +254,17 @@ class EncryptedCredentialsStorage(context: Context) : CredentialsStore {
     )
   }
 
+  private fun readInsightsDateRangeFromPrefs(): InsightsDateRange {
+    val startIso = sanitizeIsoDate(sharedPreferences.getString(KEY_INSIGHTS_START_DATE, ""))
+    val endIso = sanitizeIsoDate(sharedPreferences.getString(KEY_INSIGHTS_END_DATE, ""))
+    val useTodayAsEnd = sharedPreferences.getBoolean(KEY_INSIGHTS_USE_TODAY_END, true)
+    return InsightsDateRange(
+      startDateIso = startIso,
+      endDateIso = if (useTodayAsEnd) null else endIso,
+      useTodayAsEnd = useTodayAsEnd || endIso == null,
+    )
+  }
+
   companion object {
     private const val PREFS_FILE_NAME = "solar_sync_encrypted_prefs"
     private const val KEY_HYXI_BASE_URL = "hyxi_web_base_url"
@@ -243,6 +283,16 @@ class EncryptedCredentialsStorage(context: Context) : CredentialsStore {
     private const val KEY_HYXI_TOKEN_TYPE = "hyxi_token_type"
     private const val KEY_HYXI_CACHED_TOKEN_IDENTITY = "hyxi_web_cached_token_identity"
     private const val KEY_HYXI_COOLDOWN_UNTIL = "hyxi_cooldown_until"
+    private const val KEY_INSIGHTS_START_DATE = "insights_start_date_iso"
+    private const val KEY_INSIGHTS_END_DATE = "insights_end_date_iso"
+    private const val KEY_INSIGHTS_USE_TODAY_END = "insights_use_today_end"
+
+    private val ISO_DATE_REGEX = Regex("""^\d{4}-\d{2}-\d{2}$""")
+
+    private fun sanitizeIsoDate(raw: String?): String? {
+      val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+      return trimmed.takeIf { ISO_DATE_REGEX.matches(it) }
+    }
 
     private fun buildTokenCacheIdentity(
       username: String,

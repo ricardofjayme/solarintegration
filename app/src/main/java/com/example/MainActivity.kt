@@ -201,6 +201,7 @@ fun SolarSyncApp(viewModel: SolarViewModel) {
                 }
               },
               onOpenSettings = { navigateToTab(SettingsRoute) },
+              onSaveInsightsDateRange = { range -> viewModel.saveInsightsDateRange(range) },
             )
           }
           composable<SettingsRoute> {

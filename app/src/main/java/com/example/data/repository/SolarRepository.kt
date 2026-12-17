@@ -10,6 +10,7 @@ import com.example.data.local.SolarReadingEntity
 import com.example.data.preferences.CachedHyxiSession
 import com.example.data.preferences.CredentialsStore
 import com.example.data.preferences.EncryptedCredentialsStorage
+import com.example.data.preferences.InsightsDateRange
 import com.example.data.preferences.SolarCredentials
 import com.example.data.remote.CryptoUtils
 import com.example.data.remote.HoymilesDateDataRequest
@@ -111,8 +112,15 @@ class SolarRepository(
   private val _intradayPowerSeries = MutableStateFlow(IntradayPowerSeries())
   val intradayPowerSeries: StateFlow<IntradayPowerSeries> = _intradayPowerSeries.asStateFlow()
   val credentialsFlow = credentialsStore.credentialsFlow
+  val insightsDateRangeFlow = credentialsStore.insightsDateRangeFlow
 
   fun getCredentials(): SolarCredentials = credentialsStore.getCredentials()
+
+  fun getInsightsDateRange(): InsightsDateRange = credentialsStore.getInsightsDateRange()
+
+  fun saveInsightsDateRange(range: InsightsDateRange) {
+    credentialsStore.saveInsightsDateRange(range)
+  }
 
   fun hasBuildConfigSecrets(): Boolean = credentialsStore.hasBuildConfigSecrets()
 

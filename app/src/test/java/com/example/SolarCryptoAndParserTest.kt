@@ -1296,4 +1296,120 @@ class SolarCryptoAndParserTest {
 
     assertEquals("2023-01-07", insightsContinuous.worstDay?.dateIso)
   }
+
+  @Test
+  fun computeSolarInsights_respects_custom_date_range_with_today_and_fixed_end() {
+    fun day(date: String, total: Double) =
+      com.example.data.local.EnergyPeriodEntity(
+        periodKey = com.example.data.local.EnergyPeriodEntity.buildKey(PeriodGranularity.DAY, date),
+        granularity = PeriodGranularity.DAY.storageKey,
+        dateIso = date,
+        hoymilesKwh = total * 0.6,
+        hyxiKwh = total * 0.4,
+        totalKwh = total,
+        hoymilesAvailable = true,
+        hyxiAvailable = true,
+        updatedAtMillis = 1L,
+      )
+
+    fun month(ym: String, total: Double) =
+      com.example.data.local.EnergyPeriodEntity(
+        periodKey = com.example.data.local.EnergyPeriodEntity.buildKey(PeriodGranularity.MONTH, ym),
+        granularity = PeriodGranularity.MONTH.storageKey,
+        dateIso = ym,
+        hoymilesKwh = total * 0.6,
+        hyxiKwh = total * 0.4,
+        totalKwh = total,
+        hoymilesAvailable = true,
+        hyxiAvailable = true,
+        updatedAtMillis = 1L,
+      )
+
+    // Pre-expansion history (2025, Jan-May 2026) vs post-expansion (starting 2026-06-15)
+    val days =
+      listOf(
+        day("2025-08-10", 12.0),
+        day("2026-06-10", 10.0), // before expansion start -> must be excluded
+        day("2026-06-15", 28.0), // clipped start month day 1
+        day("2026-06-16", 30.0), // clipped start month day 2 -> June sum from 15th = 58.0
+        day("2026-07-10", 25.0),
+        day("2026-07-20", 35.0), // July sum = 60.0 (full month in daily data)
+        day("2026-08-05", 18.0),
+        day("2026-08-15", 26.0), // August sum = 44.0 (worst full month in range)
+        day("2026-09-01", 32.0),
+        day("2026-09-10", 16.0), // September up to 10th = 48.0 (clipped if end=2026-09-10)
+        day("2026-12-16", 8.0), // today incomplete
+      )
+    val cloudMonths =
+      listOf(
+        month("2025-08", 300.0),
+        month("2026-06", 350.0), // includes pre-expansion days! must NOT be used when start=2026-06-15
+        month("2026-07", 60.0),
+        month("2026-08", 44.0),
+        month("2026-09", 520.0), // includes days after 2026-09-10
+      )
+
+    // 1. Custom startDateIso + useTodayAsEnd = true
+    val openEndRange =
+      com.example.data.preferences.InsightsDateRange(
+        startDateIso = "2026-06-15",
+        endDateIso = null,
+        useTodayAsEnd = true,
+      )
+    val insightsToday =
+      com.example.ui.components.computeSolarInsights(
+        dailyPeriods = days,
+        monthlyPeriods = cloudMonths,
+        yearlyPeriods = emptyList(),
+        dateRange = openEndRange,
+        todayIso = "2026-12-16",
+        currentMonthIso = "2026-12",
+      )!!
+
+    assertEquals("2026-07-20", insightsToday.bestDay?.dateIso)
+    assertEquals("2026-09-10", insightsToday.worstDay?.dateIso) // excludes today 12-16 (8.0) and pre-06-15
+    assertEquals("2026-07", insightsToday.bestMonth?.dateIso)
+    assertEquals(60.0, insightsToday.bestMonth?.totalKwh ?: 0.0, 0.001)
+    assertEquals("2026-08", insightsToday.worstMonth?.dateIso) // 2026-06 is clipped at start so excluded from worstMonth
+    assertEquals(218.0, insightsToday.lifetimeTotalKwh, 0.001) // 58 + 60 + 44 + 48 + 8
+
+    // 2. Fixed startDateIso + fixed endDateIso (useTodayAsEnd = false)
+    val fixedRange =
+      com.example.data.preferences.InsightsDateRange(
+        startDateIso = "2026-06-15",
+        endDateIso = "2026-09-10",
+        useTodayAsEnd = false,
+      )
+    val insightsFixed =
+      com.example.ui.components.computeSolarInsights(
+        dailyPeriods = days,
+        monthlyPeriods = cloudMonths,
+        yearlyPeriods = emptyList(),
+        dateRange = fixedRange,
+        todayIso = "2026-12-16",
+        currentMonthIso = "2026-12",
+      )!!
+
+    assertEquals("2026-07-20", insightsFixed.bestDay?.dateIso)
+    assertEquals("2026-09-10", insightsFixed.worstDay?.dateIso) // end=2026-09-10 < today, so 09-10 IS included
+    assertEquals("2026-08", insightsFixed.worstMonth?.dateIso) // 2026-06 & 2026-09 are both clipped boundary months
+    assertEquals(210.0, insightsFixed.lifetimeTotalKwh, 0.001) // 58 + 60 + 44 + 48 (12-16 excluded)
+
+    // 3. Summary formatting
+    assertEquals(
+      "Todo período → Hoje",
+      com.example.ui.components.formatInsightsRangeSummary(
+        com.example.data.preferences.InsightsDateRange(),
+        todayIso = "2026-12-16",
+      ),
+    )
+    assertEquals(
+      "15/06/2026 → Hoje",
+      com.example.ui.components.formatInsightsRangeSummary(openEndRange, todayIso = "2026-12-16"),
+    )
+    assertEquals(
+      "15/06/2026 → 10/09/2026",
+      com.example.ui.components.formatInsightsRangeSummary(fixedRange, todayIso = "2026-12-16"),
+    )
+  }
 }

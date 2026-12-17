@@ -1,6 +1,7 @@
 package com.example.ui.components
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -18,17 +19,23 @@ import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Insights
 import androidx.compose.material.icons.rounded.CalendarMonth
 import androidx.compose.material.icons.rounded.CloudSync
+import androidx.compose.material.icons.rounded.DateRange
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.EmojiEvents
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -41,10 +48,13 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.local.EnergyPeriodEntity
 import com.example.data.local.PeriodGranularity
+import com.example.data.preferences.InsightsDateRange
 import com.example.ui.theme.MonoFontFamily
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 
 data class SolarGenerationInsights(
   val bestDay: EnergyPeriodEntity?,
@@ -58,41 +68,147 @@ data class SolarGenerationInsights(
   val activeMonthsCount: Int,
 )
 
+private val ISO_DATE_REGEX = Regex("""^\d{4}-\d{2}-\d{2}$""")
+
 internal fun computeSolarInsights(
   dailyPeriods: List<EnergyPeriodEntity>,
   monthlyPeriods: List<EnergyPeriodEntity>,
   yearlyPeriods: List<EnergyPeriodEntity>,
+  dateRange: InsightsDateRange = InsightsDateRange(),
   todayIso: String = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date()),
   currentMonthIso: String = SimpleDateFormat("yyyy-MM", Locale.US).format(Date()),
 ): SolarGenerationInsights? {
+  val sanitizedStart = dateRange.startDateIso?.takeIf { ISO_DATE_REGEX.matches(it) }
+  val rawEnd =
+    if (dateRange.useTodayAsEnd) todayIso
+    else (dateRange.endDateIso?.takeIf { ISO_DATE_REGEX.matches(it) } ?: todayIso)
+  val clampedEndIso = minOf(rawEnd, todayIso)
+  val isCustomRange = sanitizedStart != null || !dateRange.useTodayAsEnd
+
+  if (sanitizedStart != null && sanitizedStart > clampedEndIso) {
+    return null
+  }
+
+  val startBound = sanitizedStart ?: "0000-01-01"
   val activeDays =
     dailyPeriods
-      .filter { it.totalKwh > 0.05 && it.dateIso.length == 10 && it.dateIso <= todayIso }
+      .filter {
+        it.totalKwh > 0.05 &&
+          it.dateIso.length == 10 &&
+          it.dateIso in startBound..clampedEndIso
+      }
       .sortedBy { it.dateIso }
 
   val activeMonths =
-    monthlyPeriods
-      .filter { it.totalKwh > 0.1 && it.dateIso.length == 7 && it.dateIso <= currentMonthIso }
-      .sortedBy { it.dateIso }
+    if (!isCustomRange) {
+      monthlyPeriods
+        .filter { it.totalKwh > 0.1 && it.dateIso.length == 7 && it.dateIso <= currentMonthIso }
+        .sortedBy { it.dateIso }
+    } else {
+      val startMonthIso = sanitizedStart?.take(7) ?: "0000-01"
+      val endMonthIso = clampedEndIso.take(7)
+      val daysByMonth = activeDays.groupBy { it.dateIso.take(7) }
+      val cloudByMonth =
+        monthlyPeriods
+          .filter { it.totalKwh > 0.1 && it.dateIso.length == 7 && it.dateIso in startMonthIso..endMonthIso }
+          .associateBy { it.dateIso }
+
+      val candidateMonthKeys = (daysByMonth.keys + cloudByMonth.keys).toSortedSet()
+      candidateMonthKeys.mapNotNull { ym ->
+        val daysInMonth = daysByMonth[ym]
+        if (!daysInMonth.isNullOrEmpty()) {
+          val hKwh = daysInMonth.sumOf { it.hoymilesKwh }
+          val xKwh = daysInMonth.sumOf { it.hyxiKwh }
+          val totKwh = daysInMonth.sumOf { it.totalKwh }
+          if (totKwh > 0.1) {
+            EnergyPeriodEntity(
+              periodKey = EnergyPeriodEntity.buildKey(PeriodGranularity.MONTH, ym),
+              granularity = PeriodGranularity.MONTH.storageKey,
+              dateIso = ym,
+              hoymilesKwh = hKwh,
+              hyxiKwh = xKwh,
+              totalKwh = totKwh,
+              hoymilesAvailable = daysInMonth.any { it.hoymilesAvailable },
+              hyxiAvailable = daysInMonth.any { it.hyxiAvailable },
+              updatedAtMillis = daysInMonth.maxOf { it.updatedAtMillis },
+            )
+          } else {
+            null
+          }
+        } else {
+          // Only reuse monthly cloud totals when the month is not clipped by start/end day bounds
+          val startUnclipped = sanitizedStart == null || ym > startMonthIso || sanitizedStart.endsWith("-01")
+          val endUnclipped =
+            dateRange.useTodayAsEnd || ym < endMonthIso || isLastDayOfMonth(clampedEndIso)
+          if (startUnclipped && endUnclipped) cloudByMonth[ym] else null
+        }
+      }
+    }
 
   val activeYears =
-    yearlyPeriods
-      .filter { it.totalKwh > 0.1 && it.dateIso.length == 4 }
-      .sortedBy { it.dateIso }
+    if (!isCustomRange) {
+      yearlyPeriods
+        .filter { it.totalKwh > 0.1 && it.dateIso.length == 4 }
+        .sortedBy { it.dateIso }
+    } else {
+      activeMonths
+        .groupBy { it.dateIso.take(4) }
+        .toSortedMap()
+        .mapNotNull { (year, monthsInYear) ->
+          val totKwh = monthsInYear.sumOf { it.totalKwh }
+          if (totKwh > 0.1) {
+            EnergyPeriodEntity(
+              periodKey = EnergyPeriodEntity.buildKey(PeriodGranularity.YEAR, year),
+              granularity = PeriodGranularity.YEAR.storageKey,
+              dateIso = year,
+              hoymilesKwh = monthsInYear.sumOf { it.hoymilesKwh },
+              hyxiKwh = monthsInYear.sumOf { it.hyxiKwh },
+              totalKwh = totKwh,
+              hoymilesAvailable = monthsInYear.any { it.hoymilesAvailable },
+              hyxiAvailable = monthsInYear.any { it.hyxiAvailable },
+              updatedAtMillis = monthsInYear.maxOf { it.updatedAtMillis },
+            )
+          } else {
+            null
+          }
+        }
+    }
 
   if (activeDays.isEmpty() && activeMonths.isEmpty() && activeYears.isEmpty()) {
     return null
   }
 
   val bestDay = activeDays.maxByOrNull { it.totalKwh }
-  val closedDays = activeDays.filter { it.dateIso < todayIso }
-  val operationalDays = filterOperationalDays(closedDays)
+  val includesToday = clampedEndIso >= todayIso
+  val closedDays = if (includesToday) activeDays.filter { it.dateIso < todayIso } else activeDays
+  val operationalDays =
+    if (sanitizedStart == null) {
+      filterOperationalDays(closedDays)
+    } else if (closedDays.size >= 10) {
+      val medianKwh = medianOf(closedDays.map { it.totalKwh })
+      val withoutBlips =
+        if (medianKwh > 0.1) closedDays.filter { it.totalKwh >= medianKwh * 0.05 } else closedDays
+      if (withoutBlips.size >= 5) withoutBlips else closedDays
+    } else {
+      closedDays
+    }
   val worstDay =
     (operationalDays.ifEmpty { closedDays.ifEmpty { activeDays } }).minByOrNull { it.totalKwh }
 
   val bestMonth = activeMonths.maxByOrNull { it.totalKwh }
-  val closedMonths = activeMonths.filter { it.dateIso < currentMonthIso }
-  val operationalMonths = filterOperationalMonths(closedMonths)
+  val endMonthIso = clampedEndIso.take(7)
+  val startMonthIso = sanitizedStart?.take(7)
+  val closedMonths =
+    activeMonths.filter { month ->
+      val isIncompleteCurrentMonth = includesToday && month.dateIso >= currentMonthIso
+      val isClippedEndMonth =
+        !dateRange.useTodayAsEnd && month.dateIso == endMonthIso && !isLastDayOfMonth(clampedEndIso)
+      val isClippedStartMonth =
+        sanitizedStart != null && month.dateIso == startMonthIso && !sanitizedStart.endsWith("-01")
+      !isIncompleteCurrentMonth && !isClippedEndMonth && !isClippedStartMonth
+    }
+  val operationalMonths =
+    if (sanitizedStart == null) filterOperationalMonths(closedMonths) else closedMonths
   val worstMonth =
     (operationalMonths.ifEmpty { closedMonths.ifEmpty { activeMonths } }).minByOrNull { it.totalKwh }
 
@@ -125,6 +241,20 @@ internal fun computeSolarInsights(
     activeDaysCount = activeDays.size,
     activeMonthsCount = activeMonths.size,
   )
+}
+
+private fun isLastDayOfMonth(dateIso: String): Boolean {
+  val parts = dateIso.split("-")
+  if (parts.size != 3) return false
+  val year = parts[0].toIntOrNull() ?: return false
+  val month = parts[1].toIntOrNull() ?: return false
+  val day = parts[2].toIntOrNull() ?: return false
+  val cal =
+    Calendar.getInstance(TimeZone.getTimeZone("UTC")).apply {
+      clear()
+      set(year, month - 1, 1)
+    }
+  return day == cal.getActualMaximum(Calendar.DAY_OF_MONTH)
 }
 
 private fun filterOperationalDays(closedDays: List<EnergyPeriodEntity>): List<EnergyPeriodEntity> {
@@ -199,7 +329,7 @@ private fun medianOf(values: List<Double>): Double {
 private fun parseEpochDays(dateIso: String): Long? {
   return runCatching {
     val sdf = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply {
-      timeZone = java.util.TimeZone.getTimeZone("UTC")
+      timeZone = TimeZone.getTimeZone("UTC")
     }
     val parsed = sdf.parse(dateIso) ?: return null
     parsed.time / (24L * 60L * 60L * 1000L)
@@ -211,23 +341,31 @@ fun SolarInsightsSection(
   dailyPeriods: List<EnergyPeriodEntity>,
   monthlyPeriods: List<EnergyPeriodEntity>,
   yearlyPeriods: List<EnergyPeriodEntity>,
+  insightsDateRange: InsightsDateRange,
   hasCredentials: Boolean,
   onOpenSettings: () -> Unit,
   onSyncHistory: () -> Unit,
+  onSaveInsightsDateRange: (InsightsDateRange) -> Unit,
   modifier: Modifier = Modifier,
 ) {
   val todayIso = remember { SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date()) }
   val currentMonthIso = remember { SimpleDateFormat("yyyy-MM", Locale.US).format(Date()) }
+  var showRangeDialog by remember { mutableStateOf(false) }
+
   val insights =
-    remember(dailyPeriods, monthlyPeriods, yearlyPeriods, todayIso, currentMonthIso) {
+    remember(dailyPeriods, monthlyPeriods, yearlyPeriods, insightsDateRange, todayIso, currentMonthIso) {
       computeSolarInsights(
         dailyPeriods = dailyPeriods,
         monthlyPeriods = monthlyPeriods,
         yearlyPeriods = yearlyPeriods,
+        dateRange = insightsDateRange,
         todayIso = todayIso,
         currentMonthIso = currentMonthIso,
       )
     }
+
+  val hasAnyLocalData =
+    dailyPeriods.isNotEmpty() || monthlyPeriods.isNotEmpty() || yearlyPeriods.isNotEmpty()
 
   Column(modifier = modifier.fillMaxWidth().testTag("solar_insights_section")) {
     Row(
@@ -259,13 +397,81 @@ fun SolarInsightsSection(
       }
     }
 
+    Spacer(modifier = Modifier.height(10.dp))
+
+    Surface(
+      shape = MaterialTheme.shapes.medium,
+      color =
+        if (insightsDateRange.isCustom) MaterialTheme.colorScheme.primaryContainer
+        else MaterialTheme.colorScheme.surfaceContainerLow,
+      contentColor =
+        if (insightsDateRange.isCustom) MaterialTheme.colorScheme.onPrimaryContainer
+        else MaterialTheme.colorScheme.onSurfaceVariant,
+      border =
+        BorderStroke(
+          1.dp,
+          if (insightsDateRange.isCustom) MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+          else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+        ),
+      modifier =
+        Modifier.fillMaxWidth()
+          .minimumInteractiveComponentSize()
+          .clickable { showRangeDialog = true }
+          .testTag("insights_period_button"),
+    ) {
+      Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+      ) {
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          modifier = Modifier.weight(1f),
+        ) {
+          Icon(
+            imageVector = Icons.Rounded.DateRange,
+            contentDescription = null,
+            tint =
+              if (insightsDateRange.isCustom) MaterialTheme.colorScheme.primary
+              else MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(18.dp),
+          )
+          Text(
+            text = "Período: ${formatInsightsRangeSummary(insightsDateRange, todayIso)}",
+            style = MaterialTheme.typography.labelLarge,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+          Text(
+            text = "Alterar",
+            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+            color = MaterialTheme.colorScheme.primary,
+          )
+          Icon(
+            imageVector = Icons.Rounded.Edit,
+            contentDescription = "Alterar período dos insights",
+            tint = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size(15.dp),
+          )
+        }
+      }
+    }
+
     Spacer(modifier = Modifier.height(12.dp))
 
     if (insights == null) {
       EmptyInsightsCard(
         hasCredentials = hasCredentials,
+        isCustomFilteredEmpty = insightsDateRange.isCustom && hasAnyLocalData,
         onOpenSettings = onOpenSettings,
         onSyncHistory = onSyncHistory,
+        onResetDateRange = { onSaveInsightsDateRange(InsightsDateRange()) },
       )
     } else {
       val positiveColor = MaterialTheme.colorScheme.tertiary
@@ -405,7 +611,8 @@ fun SolarInsightsSection(
           Column(modifier = Modifier.weight(1f), horizontalAlignment = Alignment.End) {
             Text(
               text =
-                insights.bestYear?.let { "Melhor ano (${it.dateIso})" } ?: "Acumulado histórico",
+                if (insightsDateRange.isCustom) "Total no período"
+                else insights.bestYear?.let { "Melhor ano (${it.dateIso})" } ?: "Acumulado histórico",
               style = MaterialTheme.typography.labelMedium,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
               maxLines = 1,
@@ -415,7 +622,8 @@ fun SolarInsightsSection(
             Text(
               text =
                 SolarFormatters.formatKwh(
-                  insights.bestYear?.totalKwh ?: insights.lifetimeTotalKwh,
+                  if (insightsDateRange.isCustom) insights.lifetimeTotalKwh
+                  else (insights.bestYear?.totalKwh ?: insights.lifetimeTotalKwh),
                 ),
               style =
                 MaterialTheme.typography.titleMedium.copy(
@@ -430,6 +638,18 @@ fun SolarInsightsSection(
         }
       }
     }
+  }
+
+  if (showRangeDialog) {
+    InsightsDateRangeDialog(
+      initialRange = insightsDateRange,
+      todayIso = todayIso,
+      onDismiss = { showRangeDialog = false },
+      onConfirm = { newRange ->
+        onSaveInsightsDateRange(newRange)
+        showRangeDialog = false
+      },
+    )
   }
 }
 
@@ -535,8 +755,10 @@ private fun InsightMetricCard(
 @Composable
 private fun EmptyInsightsCard(
   hasCredentials: Boolean,
+  isCustomFilteredEmpty: Boolean,
   onOpenSettings: () -> Unit,
   onSyncHistory: () -> Unit,
+  onResetDateRange: () -> Unit,
 ) {
   Card(
     modifier = Modifier.fillMaxWidth().testTag("empty_insights_card"),
@@ -558,36 +780,54 @@ private fun EmptyInsightsCard(
       )
       Spacer(modifier = Modifier.height(12.dp))
       Text(
-        text = stringResource(R.string.empty_insights_title),
+        text =
+          if (isCustomFilteredEmpty) "Nenhum dado no período selecionado"
+          else stringResource(R.string.empty_insights_title),
         style = MaterialTheme.typography.titleMedium,
         color = MaterialTheme.colorScheme.onSurface,
       )
       Spacer(modifier = Modifier.height(6.dp))
       Text(
-        text = stringResource(R.string.empty_insights_desc),
+        text =
+          if (isCustomFilteredEmpty) {
+            "Não há geração registrada nesse intervalo de datas. Ajuste o filtro ou restaure todo o histórico."
+          } else {
+            stringResource(R.string.empty_insights_desc)
+          },
         style = MaterialTheme.typography.bodyMedium,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
       )
       Spacer(modifier = Modifier.height(16.dp))
-      if (!hasCredentials) {
-        Button(
-          onClick = onOpenSettings,
-          modifier = Modifier.minimumInteractiveComponentSize().testTag("empty_open_settings_button"),
-        ) {
-          Text(text = stringResource(R.string.open_settings_cta))
+      when {
+        isCustomFilteredEmpty -> {
+          OutlinedButton(
+            onClick = onResetDateRange,
+            modifier = Modifier.minimumInteractiveComponentSize().testTag("empty_reset_insights_range_button"),
+          ) {
+            Text(text = "Usar todo o histórico")
+          }
         }
-      } else {
-        Button(
-          onClick = onSyncHistory,
-          modifier = Modifier.minimumInteractiveComponentSize().testTag("empty_sync_insights_button"),
-        ) {
-          Icon(
-            imageVector = Icons.Rounded.CloudSync,
-            contentDescription = null,
-            modifier = Modifier.size(18.dp),
-          )
-          Spacer(modifier = Modifier.size(8.dp))
-          Text(text = stringResource(R.string.sync_history_cta))
+        !hasCredentials -> {
+          Button(
+            onClick = onOpenSettings,
+            modifier = Modifier.minimumInteractiveComponentSize().testTag("empty_open_settings_button"),
+          ) {
+            Text(text = stringResource(R.string.open_settings_cta))
+          }
+        }
+        else -> {
+          Button(
+            onClick = onSyncHistory,
+            modifier = Modifier.minimumInteractiveComponentSize().testTag("empty_sync_insights_button"),
+          ) {
+            Icon(
+              imageVector = Icons.Rounded.CloudSync,
+              contentDescription = null,
+              modifier = Modifier.size(18.dp),
+            )
+            Spacer(modifier = Modifier.size(8.dp))
+            Text(text = stringResource(R.string.sync_history_cta))
+          }
         }
       }
     }

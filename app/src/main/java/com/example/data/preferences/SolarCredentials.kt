@@ -26,3 +26,12 @@ data class SolarCredentials(
     const val DEFAULT_HYXI_NODE_CODE = "EU"
   }
 }
+
+data class InsightsDateRange(
+  val startDateIso: String? = null,
+  val endDateIso: String? = null,
+  val useTodayAsEnd: Boolean = true,
+) {
+  val isCustom: Boolean
+    get() = !startDateIso.isNullOrBlank() || (!useTodayAsEnd && !endDateIso.isNullOrBlank())
+}

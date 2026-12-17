@@ -4,6 +4,7 @@ import com.example.data.local.DailyHistoryEntity
 import com.example.data.local.EnergyPeriodEntity
 import com.example.data.local.PeriodGranularity
 import com.example.data.local.SolarReadingEntity
+import com.example.data.preferences.InsightsDateRange
 import com.example.data.preferences.SolarCredentials
 
 sealed interface SyncStatus {
@@ -74,6 +75,7 @@ data class SolarDashboardUiState(
   val historySyncDiagnostic: String? = null,
   val lastHistoryBackfillMillis: Long = 0L,
   val isInitialBackfillCompleted: Boolean = false,
+  val insightsDateRange: InsightsDateRange = InsightsDateRange(),
 ) {
   val activeItemsGranularity: PeriodGranularity
     get() =
