@@ -6,7 +6,7 @@
     <string name="dashboard_subtitle">Hoymiles &amp; HYXI em tempo real</string>
     <string name="unified_summary_title">Geração Unificada</string>
     <string name="current_power_label">Potência Atual</string>
-    <string name="today_energy_label">Energia Hoje</string>
+    <string name="today_energy_label">Total gerado hoje</string>
     <string name="hoymiles_title">Hoymiles</string>
     <string name="hoymiles_subtitle">S-Miles Cloud v3</string>
     <string name="hyxi_title">HYXI</string>
@@ -15,13 +15,13 @@
     <string name="status_online">Atualizado</string>
     <string name="status_offline_cache">Offline · Exibindo último registro salvo</string>
     <string name="status_not_configured">Configure suas credenciais para iniciar</string>
-    <string name="history_section_title">Leituras Recentes (Room)</string>
+    <string name="insights_section_title">Insights de Geração</string>
     <string name="period_history_title">Histórico Diário e Anual</string>
     <string name="sync_history_cta">Puxar histórico</string>
     <string name="period_history_empty">Sem registros para este período ainda. Toque em "Puxar histórico" para sincronizar os dados disponíveis e iniciar o acúmulo local.</string>
     <string name="chart_section_title">Evolução Recente</string>
-    <string name="empty_history_title">Nenhuma leitura salva</string>
-    <string name="empty_history_desc">Configure as credenciais da Hoymiles e/ou HYXI e puxe a tela para baixo para registrar a primeira leitura.</string>
+    <string name="empty_insights_title">Sem dados para insights</string>
+    <string name="empty_insights_desc">Configure as credenciais ou puxe o histórico para descobrir seus dias e meses de maior e menor geração.</string>
     <string name="open_settings_cta">Configurar Credenciais</string>
     <string name="refresh_cta">Atualizar Agora</string>
     <string name="settings_title">Configurações das Usinas</string>

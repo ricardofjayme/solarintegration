@@ -1136,4 +1136,164 @@ class SolarCryptoAndParserTest {
     val labels = com.example.ui.components.buildIntradayXAxisLabels(series.points)
     assertEquals(listOf("06:00", "06:15", "06:30", "07:00"), labels)
   }
+
+  @Test
+  fun computeSolarInsights_finds_best_and_worst_active_days_and_months() {
+    fun day(date: String, h: Double, x: Double) =
+      com.example.data.local.EnergyPeriodEntity(
+        periodKey = com.example.data.local.EnergyPeriodEntity.buildKey(PeriodGranularity.DAY, date),
+        granularity = PeriodGranularity.DAY.storageKey,
+        dateIso = date,
+        hoymilesKwh = h,
+        hyxiKwh = x,
+        totalKwh = h + x,
+        hoymilesAvailable = h > 0.0,
+        hyxiAvailable = x > 0.0,
+        updatedAtMillis = 1L,
+      )
+
+    fun month(ym: String, h: Double, x: Double) =
+      com.example.data.local.EnergyPeriodEntity(
+        periodKey = com.example.data.local.EnergyPeriodEntity.buildKey(PeriodGranularity.MONTH, ym),
+        granularity = PeriodGranularity.MONTH.storageKey,
+        dateIso = ym,
+        hoymilesKwh = h,
+        hyxiKwh = x,
+        totalKwh = h + x,
+        hoymilesAvailable = h > 0.0,
+        hyxiAvailable = x > 0.0,
+        updatedAtMillis = 1L,
+      )
+
+    fun year(y: String, total: Double) =
+      com.example.data.local.EnergyPeriodEntity(
+        periodKey = com.example.data.local.EnergyPeriodEntity.buildKey(PeriodGranularity.YEAR, y),
+        granularity = PeriodGranularity.YEAR.storageKey,
+        dateIso = y,
+        hoymilesKwh = total * 0.6,
+        hyxiKwh = total * 0.4,
+        totalKwh = total,
+        hoymilesAvailable = true,
+        hyxiAvailable = true,
+        updatedAtMillis = 1L,
+      )
+
+    val days =
+      listOf(
+        day("2025-01-01", 0.0, 0.0), // pre-start zero should be ignored
+        day("2026-11-10", 5.0, 4.0), // 9.0 kWh (worst closed day)
+        day("2026-11-20", 22.0, 15.0), // 37.0 kWh (best day)
+        day("2026-12-16", 1.2, 0.8), // today incomplete: excluded from worst day
+      )
+    val months =
+      listOf(
+        month("2024-05", 0.0, 0.0), // zero ignored
+        month("2026-06", 200.0, 150.0), // 350 kWh (worst closed month)
+        month("2026-11", 500.0, 380.0), // 880 kWh (best month)
+        month("2026-12", 120.0, 90.0), // current incomplete month: excluded from worst month
+      )
+    val years = listOf(year("2025", 5200.0), year("2026", 6100.0))
+
+    val insights =
+      com.example.ui.components.computeSolarInsights(
+        dailyPeriods = days,
+        monthlyPeriods = months,
+        yearlyPeriods = years,
+        todayIso = "2026-12-16",
+        currentMonthIso = "2026-12",
+      )
+
+    assertNotNull(insights)
+    assertEquals("2026-11-20", insights!!.bestDay?.dateIso)
+    assertEquals("2026-11-10", insights.worstDay?.dateIso)
+    assertEquals("2026-11", insights.bestMonth?.dateIso)
+    assertEquals("2026-06", insights.worstMonth?.dateIso)
+    assertEquals("2026", insights.bestYear?.dateIso)
+    assertEquals(23.0, insights.recent30DaysAvgKwh ?: 0.0, 0.001) // avg(9.0, 37.0)
+    assertEquals(11300.0, insights.lifetimeTotalKwh, 0.001)
+  }
+
+  @Test
+  fun computeSolarInsights_excludes_commissioning_test_days_and_partial_first_month() {
+    fun day(date: String, total: Double) =
+      com.example.data.local.EnergyPeriodEntity(
+        periodKey = com.example.data.local.EnergyPeriodEntity.buildKey(PeriodGranularity.DAY, date),
+        granularity = PeriodGranularity.DAY.storageKey,
+        dateIso = date,
+        hoymilesKwh = total * 0.6,
+        hyxiKwh = total * 0.4,
+        totalKwh = total,
+        hoymilesAvailable = true,
+        hyxiAvailable = true,
+        updatedAtMillis = 1L,
+      )
+
+    fun month(ym: String, total: Double) =
+      com.example.data.local.EnergyPeriodEntity(
+        periodKey = com.example.data.local.EnergyPeriodEntity.buildKey(PeriodGranularity.MONTH, ym),
+        granularity = PeriodGranularity.MONTH.storageKey,
+        dateIso = ym,
+        hoymilesKwh = total * 0.6,
+        hyxiKwh = total * 0.4,
+        totalKwh = total,
+        hoymilesAvailable = true,
+        hyxiAvailable = true,
+        updatedAtMillis = 1L,
+      )
+
+    // Case A: commissioning test burst (2023-01-03, 2023-01-04) + gap waiting for homologation + continuous ops
+    val daysWithGap =
+      listOf(
+        day("2023-01-03", 0.4), // commissioning minutes test
+        day("2023-01-04", 1.8), // brief follow-up test before zero gap
+        day("2023-01-18", 22.0),
+        day("2023-01-19", 24.5),
+        day("2023-01-20", 25.0),
+        day("2023-01-21", 23.0),
+        day("2023-01-22", 4.9), // genuine cloudy operational day
+        day("2023-01-23", 26.0),
+        day("2023-01-24", 27.0),
+      )
+    val monthsWithPartialStart =
+      listOf(
+        month("2023-01", 150.0), // partial install month
+        month("2023-02", 620.0),
+        month("2023-06", 430.0), // lowest full month
+        month("2023-11", 790.0),
+      )
+
+    val insightsGap =
+      com.example.ui.components.computeSolarInsights(
+        dailyPeriods = daysWithGap,
+        monthlyPeriods = monthsWithPartialStart,
+        yearlyPeriods = emptyList(),
+        todayIso = "2026-12-16",
+        currentMonthIso = "2026-12",
+      )!!
+
+    assertEquals("2023-01-22", insightsGap.worstDay?.dateIso)
+    assertEquals("2023-06", insightsGap.worstMonth?.dateIso)
+
+    // Case B: commissioning single partial day with NO zero gap afterward
+    val daysContinuous =
+      listOf(
+        day("2023-01-03", 0.6), // partial install day
+        day("2023-01-04", 21.0),
+        day("2023-01-05", 24.0),
+        day("2023-01-06", 25.0),
+        day("2023-01-07", 5.2), // lowest real day
+        day("2023-01-08", 26.0),
+        day("2023-01-09", 23.5),
+      )
+    val insightsContinuous =
+      com.example.ui.components.computeSolarInsights(
+        dailyPeriods = daysContinuous,
+        monthlyPeriods = monthsWithPartialStart,
+        yearlyPeriods = emptyList(),
+        todayIso = "2026-12-16",
+        currentMonthIso = "2026-12",
+      )!!
+
+    assertEquals("2023-01-07", insightsContinuous.worstDay?.dateIso)
+  }
 }

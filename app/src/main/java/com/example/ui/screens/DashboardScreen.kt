@@ -15,23 +15,18 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CloudOff
-import androidx.compose.material.icons.outlined.EnergySavingsLeaf
-import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.SolarPower
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.WbSunny
-import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -65,12 +60,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.local.PeriodGranularity
-import com.example.data.local.SolarReadingEntity
 import com.example.ui.PlantSnapshot
 import com.example.ui.SolarDashboardUiState
 import com.example.ui.SyncStatus
 import com.example.ui.components.EnergyPeriodHistoryCard
 import com.example.ui.components.SolarFormatters
+import com.example.ui.components.SolarInsightsSection
 import com.example.ui.components.SolarTrendChartCard
 import com.example.ui.theme.HyxiCyan
 import com.example.ui.theme.MonoFontFamily
@@ -162,49 +157,15 @@ fun DashboardScreen(
           )
         }
 
-        item(key = "history_header") {
-          Row(
-            modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-          ) {
-            Row(
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-              Icon(
-                imageVector = Icons.Outlined.History,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary,
-              )
-              Text(
-                text = stringResource(R.string.history_section_title),
-                style = MaterialTheme.typography.titleLarge,
-                color = MaterialTheme.colorScheme.onBackground,
-              )
-            }
-            if (uiState.history.isNotEmpty()) {
-              Text(
-                text = "${uiState.history.size} registros",
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-              )
-            }
-          }
-        }
-
-        if (uiState.history.isEmpty()) {
-          item(key = "empty_history") {
-            EmptyHistoryCard(
-              hasCredentials = uiState.credentials.hasAnyConfigured,
-              onOpenSettings = onOpenSettings,
-              onRefresh = onRefresh,
-            )
-          }
-        } else {
-          items(items = uiState.history, key = { it.id }) { reading ->
-            SolarReadingHistoryRow(reading = reading)
-          }
+        item(key = "insights_section") {
+          SolarInsightsSection(
+            dailyPeriods = uiState.dailyPeriods,
+            monthlyPeriods = uiState.monthlyPeriods,
+            yearlyPeriods = uiState.yearlyPeriods,
+            hasCredentials = uiState.credentials.hasAnyConfigured,
+            onOpenSettings = onOpenSettings,
+            onSyncHistory = onSyncHistoricalPeriods,
+          )
         }
 
         item(key = "bottom_spacer") {
@@ -445,13 +406,13 @@ private fun UnifiedSummaryHeroCard(
           horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
           Surface(
-            color = SolarAmber.copy(alpha = 0.2f),
+            color = Color.White.copy(alpha = 0.16f),
             shape = CircleShape,
           ) {
             Icon(
               imageVector = Icons.Rounded.WbSunny,
               contentDescription = null,
-              tint = SolarAmber,
+              tint = Color.White,
               modifier = Modifier.padding(6.dp).size(18.dp),
             )
           }
@@ -482,7 +443,7 @@ private fun UnifiedSummaryHeroCard(
                   fontFamily = MonoFontFamily,
                   fontWeight = FontWeight.Bold,
                 ),
-              color = SolarAmber,
+              color = Color.White,
               maxLines = 1,
               overflow = TextOverflow.Ellipsis,
             )
@@ -724,119 +685,6 @@ private fun PlantMetricCard(
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
           )
-        }
-      }
-    }
-  }
-}
-
-@Composable
-private fun SolarReadingHistoryRow(reading: SolarReadingEntity) {
-  Card(
-    modifier = Modifier.fillMaxWidth().testTag("history_item_${reading.id}"),
-    shape = MaterialTheme.shapes.medium,
-    colors =
-      CardDefaults.cardColors(
-        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-      ),
-  ) {
-    Row(
-      modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
-      horizontalArrangement = Arrangement.SpaceBetween,
-      verticalAlignment = Alignment.CenterVertically,
-    ) {
-      Column(modifier = Modifier.weight(1f)) {
-        Text(
-          text = SolarFormatters.formatDateTime(reading.timestampMillis),
-          style = MaterialTheme.typography.labelLarge,
-          color = MaterialTheme.colorScheme.onSurface,
-        )
-        Spacer(modifier = Modifier.height(4.dp))
-        Text(
-          text =
-            "Hoymiles: ${SolarFormatters.formatKwh(reading.hoymilesEnergyTodayKwh)} · HYXI: ${SolarFormatters.formatKwh(reading.hyxiEnergyTodayKwh)}",
-          style = MaterialTheme.typography.bodyMedium,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
-        )
-      }
-
-      Spacer(modifier = Modifier.width(12.dp))
-
-      Column(horizontalAlignment = Alignment.End) {
-        Text(
-          text = SolarFormatters.formatKwh(reading.totalEnergyTodayKwh),
-          style =
-            MaterialTheme.typography.titleMedium.copy(
-              fontFamily = MonoFontFamily,
-              fontWeight = FontWeight.Bold,
-            ),
-          color = MaterialTheme.colorScheme.primary,
-        )
-        Text(
-          text = SolarFormatters.formatWatts(reading.totalPowerW),
-          style =
-            MaterialTheme.typography.labelMedium.copy(
-              fontFamily = MonoFontFamily,
-            ),
-          color = MaterialTheme.colorScheme.secondary,
-        )
-      }
-    }
-  }
-}
-
-@Composable
-private fun EmptyHistoryCard(
-  hasCredentials: Boolean,
-  onOpenSettings: () -> Unit,
-  onRefresh: () -> Unit,
-) {
-  Card(
-    modifier = Modifier.fillMaxWidth().testTag("empty_history_card"),
-    shape = MaterialTheme.shapes.large,
-    colors =
-      CardDefaults.cardColors(
-        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-      ),
-  ) {
-    Column(
-      modifier = Modifier.fillMaxWidth().padding(24.dp),
-      horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-      Icon(
-        imageVector = Icons.Outlined.EnergySavingsLeaf,
-        contentDescription = null,
-        tint = MaterialTheme.colorScheme.primary,
-        modifier = Modifier.size(40.dp),
-      )
-      Spacer(modifier = Modifier.height(12.dp))
-      Text(
-        text = stringResource(R.string.empty_history_title),
-        style = MaterialTheme.typography.titleMedium,
-        color = MaterialTheme.colorScheme.onSurface,
-      )
-      Spacer(modifier = Modifier.height(6.dp))
-      Text(
-        text = stringResource(R.string.empty_history_desc),
-        style = MaterialTheme.typography.bodyMedium,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-      )
-      Spacer(modifier = Modifier.height(16.dp))
-      if (!hasCredentials) {
-        Button(
-          onClick = onOpenSettings,
-          modifier = Modifier.minimumInteractiveComponentSize().testTag("empty_open_settings_button"),
-        ) {
-          Text(text = stringResource(R.string.open_settings_cta))
-        }
-      } else {
-        Button(
-          onClick = onRefresh,
-          modifier = Modifier.minimumInteractiveComponentSize().testTag("empty_refresh_button"),
-        ) {
-          Text(text = stringResource(R.string.refresh_cta))
         }
       }
     }
