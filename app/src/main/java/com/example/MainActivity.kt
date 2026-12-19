@@ -202,14 +202,17 @@ fun SolarSyncApp(viewModel: SolarViewModel) {
               },
               onOpenSettings = { navigateToTab(SettingsRoute) },
               onSaveInsightsDateRange = { range -> viewModel.saveInsightsDateRange(range) },
+              onRefreshTuyaRealtime = { viewModel.refreshTuyaRealtime() },
             )
           }
           composable<SettingsRoute> {
             SettingsScreen(
               credentials = uiState.credentials,
               hasBuildConfigSecrets = uiState.hasBuildConfigSecrets,
+              historyBackfillProgress = uiState.historyBackfillProgress,
               onSaveCredentials = { updated -> viewModel.saveCredentials(updated) },
               onLoadSecrets = { viewModel.loadFromBuildConfigSecrets() },
+              onStartInitialBackfill = { viewModel.runInitialHistoricalBackfill() },
               onClearHistory = { viewModel.clearHistory() },
               onNavigateBack = { navigateToTab(DashboardRoute) },
               showBackButton = !useNavigationRail,

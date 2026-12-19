@@ -6,9 +6,12 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -17,6 +20,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
@@ -24,10 +28,12 @@ import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.BarChart
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudSync
+import androidx.compose.material.icons.rounded.TableChart
 import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -37,6 +43,7 @@ import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -60,8 +67,10 @@ import com.example.R
 import com.example.data.local.EnergyPeriodEntity
 import com.example.data.local.PeriodGranularity
 import com.example.ui.theme.HyxiCyan
+import com.example.ui.theme.LivoltekViolet
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.SolarAmber
+import com.example.ui.theme.SolarEmerald
 
 private val DISPLAY_GRANULARITIES = listOf(PeriodGranularity.DAY, PeriodGranularity.YEAR)
 
@@ -82,6 +91,7 @@ internal fun buildXAxisTickLabels(
   }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun EnergyPeriodHistoryCard(
   selectedGranularity: PeriodGranularity,
@@ -132,6 +142,9 @@ fun EnergyPeriodHistoryCard(
     }
 
   val totalSumKwh = remember(periods) { periods.sumOf { it.totalKwh } }
+  val totalLivoltekKwh = remember(periods) { periods.sumOf { it.livoltekKwh } }
+  val hasLivoltekData = totalLivoltekKwh > 0.001
+  var showTable by remember { mutableStateOf(false) }
   val displayTotalKwh =
     if (cloudTotalOverrideKwh != null && cloudTotalOverrideKwh > totalSumKwh + 0.01) {
       cloudTotalOverrideKwh
@@ -184,16 +197,18 @@ fun EnergyPeriodHistoryCard(
               } else {
                 "${chartItems.size} dias"
               }
+            val evSuffix =
+              if (hasLivoltekData) " · EV ${SolarFormatters.formatKwh(totalLivoltekKwh)}" else ""
             Text(
               text =
-                if (chartItems.isNotEmpty() || displayTotalKwh > 0.0) {
-                  "$unitLabel · Total ${SolarFormatters.formatKwh(displayTotalKwh)}$syncSuffix"
+                if (chartItems.isNotEmpty() || displayTotalKwh > 0.0 || hasLivoltekData) {
+                  "$unitLabel · Solar ${SolarFormatters.formatKwh(displayTotalKwh)}$evSuffix$syncSuffix"
                 } else {
                   "Acumulado local + nuvem"
                 },
               style = MaterialTheme.typography.labelMedium,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
-              maxLines = 1,
+              maxLines = 2,
               overflow = TextOverflow.Ellipsis,
             )
           }
@@ -330,21 +345,36 @@ fun EnergyPeriodHistoryCard(
         )
       } else {
         // Legend + peak KPI
-        Row(
-          modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.SpaceBetween,
-          verticalAlignment = Alignment.CenterVertically,
-        ) {
-          Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+          FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+          ) {
             LegendDot(color = SolarAmber, label = "Hoymiles")
             LegendDot(color = HyxiCyan, label = "HYXI")
+            LegendDot(color = LivoltekViolet, label = "Livoltek (EV)")
           }
-          val peakKwh = chartItems.maxOf { it.totalKwh }
-          Text(
-            text = "Pico ${SolarFormatters.formatKwh(peakKwh)}",
-            style = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFontFamily),
-            color = MaterialTheme.colorScheme.primary,
-          )
+          FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+          ) {
+            val peakSolarKwh = chartItems.maxOf { it.totalKwh }
+            Text(
+              text = "Pico solar ${SolarFormatters.formatKwh(peakSolarKwh)}",
+              style = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFontFamily),
+              color = MaterialTheme.colorScheme.primary,
+            )
+            if (hasLivoltekData) {
+              val peakEvKwh = chartItems.maxOf { it.livoltekKwh }
+              Text(
+                text = "Pico EV ${SolarFormatters.formatKwh(peakEvKwh)}",
+                style = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFontFamily),
+                color = LivoltekViolet,
+              )
+            }
+          }
         }
 
         Spacer(modifier = Modifier.height(10.dp))
@@ -396,13 +426,16 @@ fun EnergyPeriodHistoryCard(
             )
           }
 
-          val maxTotal = chartItems.maxOf { it.totalKwh }.coerceAtLeast(0.1)
+          val maxTotal =
+            chartItems
+              .maxOf { maxOf(it.totalKwh, it.livoltekKwh) }
+              .coerceAtLeast(0.1)
           val count = chartItems.size.coerceAtLeast(1)
           val slotWidth = w / count.toFloat()
-          val barWidth = (slotWidth * 0.60f).coerceIn(5.dp.toPx(), 32.dp.toPx())
-          val corner = CornerRadius(4.dp.toPx(), 4.dp.toPx())
+          val corner = CornerRadius(2.5.dp.toPx(), 2.5.dp.toPx())
           val hasSelection = selectedBar != null
           val baseBottom = topPad + usableHeight
+          val barSeriesCount = 1 + (if (hasLivoltekData) 1 else 0)
 
           chartItems.forEachIndexed { idx, period ->
             val slotLeft = idx * slotWidth
@@ -412,55 +445,86 @@ fun EnergyPeriodHistoryCard(
             if (isSelected) {
               drawRoundRect(
                 color = primaryColor.copy(alpha = 0.14f),
-                topLeft = Offset(slotLeft + slotWidth * 0.08f, topPad - 4.dp.toPx()),
-                size = Size(slotWidth * 0.84f, usableHeight + 6.dp.toPx()),
+                topLeft = Offset(slotLeft + slotWidth * 0.04f, topPad - 4.dp.toPx()),
+                size = Size(slotWidth * 0.92f, usableHeight + 6.dp.toPx()),
                 cornerRadius = CornerRadius(6.dp.toPx(), 6.dp.toPx()),
               )
             }
 
-            val left = slotLeft + (slotWidth - barWidth) / 2f
             val totalRatio = (period.totalKwh / maxTotal).toFloat().coerceIn(0f, 1f)
             val totalHeight =
               (usableHeight * totalRatio).coerceAtLeast(
                 if (period.totalKwh > 0.0) 3.dp.toPx() else 0f
               )
+            val evRatio = (period.livoltekKwh / maxTotal).toFloat().coerceIn(0f, 1f)
+            val evHeight =
+              (usableHeight * evRatio).coerceAtLeast(
+                if (period.livoltekKwh > 0.001) 3.dp.toPx() else 0f
+              )
 
-            if (totalHeight <= 0.1f) {
+            val groupWidth =
+              if (barSeriesCount == 1) (slotWidth * 0.60f).coerceIn(5.dp.toPx(), 32.dp.toPx())
+              else (slotWidth * 0.78f).coerceIn(7.dp.toPx(), 40.dp.toPx())
+            val gap =
+              if (barSeriesCount == 1) 0f
+              else (slotWidth * 0.06f).coerceIn(1.dp.toPx(), 3.dp.toPx())
+            val singleBarWidth =
+              ((groupWidth - gap * (barSeriesCount - 1)) / barSeriesCount.toFloat())
+                .coerceAtLeast(2.dp.toPx())
+            var cursorX = slotLeft + (slotWidth - groupWidth) / 2f
+
+            val hasAnyBar = totalHeight > 0.1f || evHeight > 0.1f
+            if (!hasAnyBar) {
               drawRoundRect(
                 color = stubBarColor.copy(alpha = if (isSelected) 0.8f else 0.35f),
-                topLeft = Offset(left, baseBottom - 2.dp.toPx()),
-                size = Size(barWidth, 2.dp.toPx()),
+                topLeft = Offset(cursorX, baseBottom - 2.dp.toPx()),
+                size = Size(groupWidth, 2.dp.toPx()),
                 cornerRadius = corner,
               )
             } else {
-              val hHeight =
-                if (period.totalKwh > 0.0001) {
-                  (totalHeight * (period.hoymilesKwh / period.totalKwh).toFloat()).coerceAtLeast(0f)
-                } else {
-                  0f
+              // 1. Solar stacked (Hoymiles + HYXI)
+              if (totalHeight > 0.1f) {
+                val hHeight =
+                  if (period.totalKwh > 0.0001) {
+                    (totalHeight * (period.hoymilesKwh / period.totalKwh).toFloat())
+                      .coerceAtLeast(0f)
+                  } else {
+                    0f
+                  }
+                val xHeight = (totalHeight - hHeight).coerceAtLeast(0f)
+                if (hHeight > 0.5f) {
+                  drawRoundRect(
+                    color = SolarAmber.copy(alpha = alpha),
+                    topLeft = Offset(cursorX, baseBottom - hHeight),
+                    size = Size(singleBarWidth, hHeight),
+                    cornerRadius = corner,
+                  )
                 }
-              val xHeight = (totalHeight - hHeight).coerceAtLeast(0f)
-
-              if (hHeight > 0.5f) {
-                drawRoundRect(
-                  color = SolarAmber.copy(alpha = alpha),
-                  topLeft = Offset(left, baseBottom - hHeight),
-                  size = Size(barWidth, hHeight),
-                  cornerRadius = corner,
-                )
+                if (xHeight > 0.5f) {
+                  drawRoundRect(
+                    color = HyxiCyan.copy(alpha = alpha),
+                    topLeft = Offset(cursorX, baseBottom - hHeight - xHeight),
+                    size = Size(singleBarWidth, xHeight),
+                    cornerRadius = corner,
+                  )
+                }
               }
-              if (xHeight > 0.5f) {
+              cursorX += singleBarWidth + gap
+
+              // 2. Livoltek EV
+              if (hasLivoltekData && evHeight > 0.1f) {
                 drawRoundRect(
-                  color = HyxiCyan.copy(alpha = alpha),
-                  topLeft = Offset(left, baseBottom - hHeight - xHeight),
-                  size = Size(barWidth, xHeight),
+                  color = LivoltekViolet.copy(alpha = alpha),
+                  topLeft = Offset(cursorX, baseBottom - evHeight),
+                  size = Size(singleBarWidth, evHeight),
                   cornerRadius = corner,
                 )
               }
             }
 
             if (isSelected) {
-              val markerY = (baseBottom - totalHeight - 6.dp.toPx()).coerceAtLeast(5.dp.toPx())
+              val tallest = maxOf(totalHeight, evHeight)
+              val markerY = (baseBottom - tallest - 6.dp.toPx()).coerceAtLeast(5.dp.toPx())
               drawCircle(
                 color = primaryColor,
                 radius = 3.dp.toPx(),
@@ -496,6 +560,7 @@ fun EnergyPeriodHistoryCard(
             SelectedBarDetailCard(
               period = period,
               granularity = itemsGranularity,
+              showLivoltekAlways = hasLivoltekData,
               onClearSelection = { selectedBarDateIso = null },
             )
           } else {
@@ -524,6 +589,28 @@ fun EnergyPeriodHistoryCard(
             }
           }
         }
+
+        Spacer(modifier = Modifier.height(6.dp))
+
+        TextButton(
+          onClick = { showTable = !showTable },
+          modifier = Modifier.minimumInteractiveComponentSize().testTag("toggle_history_table_button"),
+        ) {
+          Icon(
+            imageVector = Icons.Rounded.TableChart,
+            contentDescription = null,
+            modifier = Modifier.size(18.dp),
+          )
+          Spacer(modifier = Modifier.width(6.dp))
+          Text(text = if (showTable) "Ocultar tabela" else "Ver tabela")
+        }
+
+        if (showTable) {
+          HistoricalComparisonTable(
+            items = chartItems.sortedByDescending { it.dateIso },
+            granularity = itemsGranularity,
+          )
+        }
       }
     }
   }
@@ -548,6 +635,7 @@ private fun LegendDot(color: Color, label: String) {
 private fun SelectedBarDetailCard(
   period: EnergyPeriodEntity,
   granularity: PeriodGranularity,
+  showLivoltekAlways: Boolean = false,
   onClearSelection: () -> Unit,
 ) {
   val total = period.totalKwh.coerceAtLeast(0.0)
@@ -604,30 +692,134 @@ private fun SelectedBarDetailCard(
         horizontalArrangement = Arrangement.spacedBy(10.dp),
       ) {
         SourceBreakdownPill(
-          label = "Hoymiles",
-          kwh = period.hoymilesKwh,
-          percent = hPct,
+          label = "Hoymiles ($hPct%)",
+          valueText = SolarFormatters.formatKwh(period.hoymilesKwh),
           accentColor = SolarAmber,
           modifier = Modifier.weight(1f),
         )
         SourceBreakdownPill(
-          label = "HYXI",
-          kwh = period.hyxiKwh,
-          percent = xPct,
+          label = "HYXI ($xPct%)",
+          valueText = SolarFormatters.formatKwh(period.hyxiKwh),
           accentColor = HyxiCyan,
           modifier = Modifier.weight(1f),
         )
+      }
+
+      if (showLivoltekAlways || period.livoltekKwh > 0.0001 || period.livoltekCharges > 0 || period.livoltekAvailable) {
+        Spacer(modifier = Modifier.height(8.dp))
+        val netBalance = period.netBalanceKwh
+        val netColor = if (netBalance >= -0.004) SolarEmerald else MaterialTheme.colorScheme.error
+        val evLabel =
+          if (period.livoltekCharges > 0) "Livoltek EV (${period.livoltekCharges} rec.)"
+          else "Livoltek EV"
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+          SourceBreakdownPill(
+            label = evLabel,
+            valueText = SolarFormatters.formatKwh(period.livoltekKwh),
+            accentColor = LivoltekViolet,
+            modifier = Modifier.weight(1f),
+          )
+          SourceBreakdownPill(
+            label = "Balanço líquido",
+            valueText = SolarFormatters.formatSignedKwh(netBalance),
+            accentColor = netColor,
+            valueColor = netColor,
+            modifier = Modifier.weight(1f),
+          )
+        }
       }
     }
   }
 }
 
 @Composable
+private fun HistoricalComparisonTable(
+  items: List<EnergyPeriodEntity>,
+  granularity: PeriodGranularity,
+) {
+  Surface(
+    color = MaterialTheme.colorScheme.surfaceContainer,
+    shape = MaterialTheme.shapes.small,
+    modifier = Modifier.fillMaxWidth().testTag("history_comparison_table"),
+  ) {
+    Column(
+      modifier =
+        Modifier.fillMaxWidth()
+          .horizontalScroll(rememberScrollState())
+          .padding(10.dp),
+    ) {
+      Row(
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        modifier = Modifier.padding(bottom = 6.dp),
+      ) {
+        TableHeaderCell("Período", widthDp = 76)
+        TableHeaderCell("Hoym.", widthDp = 72, color = SolarAmber)
+        TableHeaderCell("HYXI", widthDp = 72, color = HyxiCyan)
+        TableHeaderCell("EV", widthDp = 72, color = LivoltekViolet)
+      }
+      HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+      items.forEachIndexed { idx, row ->
+        Row(
+          horizontalArrangement = Arrangement.spacedBy(12.dp),
+          modifier = Modifier.padding(vertical = 6.dp),
+        ) {
+          TableBodyCell(
+            SolarFormatters.formatShortPeriodAxisLabel(row.dateIso, granularity),
+            widthDp = 76,
+          )
+          TableBodyCell(formatCompactNum(row.hoymilesKwh), widthDp = 72)
+          TableBodyCell(formatCompactNum(row.hyxiKwh), widthDp = 72)
+          TableBodyCell(formatCompactNum(row.livoltekKwh), widthDp = 72)
+        }
+        if (idx < items.lastIndex) {
+          HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f))
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun TableHeaderCell(
+  text: String,
+  widthDp: Int,
+  color: Color = MaterialTheme.colorScheme.onSurfaceVariant,
+) {
+  Text(
+    text = text,
+    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+    color = color,
+    modifier = Modifier.width(widthDp.dp),
+    maxLines = 1,
+  )
+}
+
+@Composable
+private fun TableBodyCell(
+  text: String,
+  widthDp: Int,
+) {
+  Text(
+    text = text,
+    style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+    color = MaterialTheme.colorScheme.onSurface,
+    modifier = Modifier.width(widthDp.dp),
+    maxLines = 1,
+  )
+}
+
+private fun formatCompactNum(value: Double): String =
+  String.format(java.util.Locale.forLanguageTag("pt-BR"), "%.2f", value)
+
+@Composable
 private fun SourceBreakdownPill(
   label: String,
-  kwh: Double,
-  percent: Int,
+  valueText: String,
   accentColor: Color,
+  valueColor: Color = MaterialTheme.colorScheme.onSurface,
   modifier: Modifier = Modifier,
 ) {
   Surface(
@@ -643,20 +835,20 @@ private fun SourceBreakdownPill(
       Box(modifier = Modifier.size(9.dp).clip(CircleShape).background(accentColor))
       Column {
         Text(
-          text = "$label ($percent%)",
+          text = label,
           style = MaterialTheme.typography.labelSmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
           maxLines = 1,
           overflow = TextOverflow.Ellipsis,
         )
         Text(
-          text = SolarFormatters.formatKwh(kwh),
+          text = valueText,
           style =
             MaterialTheme.typography.labelLarge.copy(
               fontFamily = MonoFontFamily,
               fontWeight = FontWeight.SemiBold,
             ),
-          color = MaterialTheme.colorScheme.onSurface,
+          color = valueColor,
           maxLines = 1,
           overflow = TextOverflow.Ellipsis,
         )

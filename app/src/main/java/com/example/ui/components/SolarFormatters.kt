@@ -29,6 +29,49 @@ object SolarFormatters {
     return "${formatter.format(kwh)} kWh"
   }
 
+  fun formatSignedKwh(kwh: Double): String {
+    val formatter =
+      NumberFormat.getNumberInstance(ptBrLocale).apply {
+        minimumFractionDigits = 2
+        maximumFractionDigits = 2
+      }
+    val prefix =
+      when {
+        kwh > 0.004 -> "+"
+        kwh < -0.004 -> "−"
+        else -> ""
+      }
+    val absValue = if (kotlin.math.abs(kwh) <= 0.004) 0.0 else kotlin.math.abs(kwh)
+    return "$prefix${formatter.format(absValue)} kWh"
+  }
+
+  fun formatHours(hours: Double): String {
+    val formatter =
+      NumberFormat.getNumberInstance(ptBrLocale).apply {
+        minimumFractionDigits = 1
+        maximumFractionDigits = 1
+      }
+    return "${formatter.format(hours)} h"
+  }
+
+  fun formatVolts(volts: Double): String {
+    val formatter =
+      NumberFormat.getNumberInstance(ptBrLocale).apply {
+        minimumFractionDigits = 1
+        maximumFractionDigits = 1
+      }
+    return "${formatter.format(volts)} V"
+  }
+
+  fun formatAmps(amps: Double): String {
+    val formatter =
+      NumberFormat.getNumberInstance(ptBrLocale).apply {
+        minimumFractionDigits = 2
+        maximumFractionDigits = 2
+      }
+    return "${formatter.format(amps)} A"
+  }
+
   fun formatTimeOnly(millis: Long): String {
     val sdf = SimpleDateFormat("HH:mm:ss", ptBrLocale)
     return sdf.format(Date(millis))

@@ -32,6 +32,7 @@ import java.util.concurrent.TimeUnit
 import javax.crypto.Cipher
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Protocol
@@ -1412,4 +1413,524 @@ class SolarCryptoAndParserTest {
       com.example.ui.components.formatInsightsRangeSummary(fixedRange, todayIso = "2026-12-16"),
     )
   }
+
+  @Test
+  fun livoltek_login_request_md5_and_response_parsing() {
+    val gson = NetworkClients.createApiGson()
+    val md5Pass = com.example.data.remote.CryptoUtils.md5HexLower("SenhaTeste123")
+    assertEquals(32, md5Pass.length)
+    assertEquals(md5Pass.lowercase(), md5Pass)
+
+    val req =
+      com.example.data.remote.LivoltekLoginRequest(
+        loginAccount = "ricardofjayme",
+        password = md5Pass,
+      )
+    val reqJson = gson.toJson(req)
+    assertTrue(reqJson.contains(""""login_account":"ricardofjayme""""))
+    assertTrue(reqJson.contains(""""password":"$md5Pass""""))
+    assertTrue(reqJson.contains(""""language":"en""""))
+    assertTrue(reqJson.contains(""""device_type":0"""))
+
+    val respJson =
+      """
+      {
+        "msg_code": "operate.success",
+        "msg": "ok",
+        "data": {
+          "access_token": "jwt.sample.token",
+          "session_expiry_time": 1798000000000,
+          "owner": {
+            "id": 434847327739904
+          }
+        }
+      }
+      """.trimIndent()
+    val resp = gson.fromJson(respJson, com.example.data.remote.LivoltekLoginResponse::class.java)
+    assertTrue(resp.isSuccessful())
+    assertEquals("jwt.sample.token", resp.data?.accessToken)
+    assertEquals(1798000000000L, resp.data?.sessionExpiryTime)
+    assertEquals(434847327739904L, resp.data?.owner?.id)
+  }
+
+  @Test
+  fun livoltek_charging_sample_daily_and_monthly_parsing_is_resilient() {
+    val gson = NetworkClients.createApiGson()
+    val dailyJson =
+      """
+      {
+        "msg_code": "operate.success",
+        "data": [
+          {"dateTime": "2026-12-15", "chargeEnergy": "24.24", "chargeNum": 2, "chargeTime": "4.38"},
+          {"dateTime": "2026-12-16", "chargeEnergy": "12,50", "chargeNum": 1, "chargeTime": "2,10"},
+          {"dateTime": " ", "chargeEnergy": "99.0", "chargeNum": 3, "chargeTime": "1.0"},
+          {"dateTime": "2026-12-17", "chargeEnergy": null, "chargeNum": null, "chargeTime": null}
+        ]
+      }
+      """.trimIndent()
+    val dailyResp =
+      gson.fromJson(dailyJson, com.example.data.remote.LivoltekChargingSampleResponse::class.java)
+    assertTrue(dailyResp.isSuccessful())
+    val parsedDaily = dailyResp.extractParsedSamples()
+    assertEquals(3, parsedDaily.size)
+    assertEquals("2026-12-15", parsedDaily[0].dateTime)
+    assertEquals(24.24, parsedDaily[0].chargeEnergyKwh, 0.001)
+    assertEquals(2, parsedDaily[0].chargeNum)
+    assertEquals(4.38, parsedDaily[0].chargeTimeHours, 0.001)
+    assertEquals(12.50, parsedDaily[1].chargeEnergyKwh, 0.001)
+    assertEquals(2.10, parsedDaily[1].chargeTimeHours, 0.001)
+    assertEquals(0.0, parsedDaily[2].chargeEnergyKwh, 0.001)
+    assertEquals(0, parsedDaily[2].chargeNum)
+
+    val monthlyJson =
+      """
+      {
+        "msg_code": "operate.success",
+        "data": [
+          {"dateTime": "2026-10", "chargeEnergy": "662.55", "chargeNum": 24, "chargeTime": "110.2"}
+        ]
+      }
+      """.trimIndent()
+    val monthlyResp =
+      gson.fromJson(monthlyJson, com.example.data.remote.LivoltekChargingSampleResponse::class.java)
+    val parsedMonthly = monthlyResp.extractParsedSamples()
+    assertEquals(1, parsedMonthly.size)
+    assertEquals("2026-10", parsedMonthly[0].dateTime)
+    assertEquals(662.55, parsedMonthly[0].chargeEnergyKwh, 0.001)
+    assertEquals(24, parsedMonthly[0].chargeNum)
+  }
+
+  @Test
+  fun livoltek_month_bounds_and_net_balance_calculations() {
+    assertEquals(
+      "2026-12-01 00:00:00" to "2026-12-31 00:00:00",
+      com.example.data.repository.SolarRepository.buildLivoltekMonthBounds("2026-12"),
+    )
+    assertEquals(
+      "2024-02-01 00:00:00" to "2024-02-29 00:00:00",
+      com.example.data.repository.SolarRepository.buildLivoltekMonthBounds("2024-02"),
+    )
+    assertEquals(
+      "2026-02-01 00:00:00" to "2026-02-28 00:00:00",
+      com.example.data.repository.SolarRepository.buildLivoltekMonthBounds("2026-02"),
+    )
+
+    val period =
+      com.example.data.local.EnergyPeriodEntity(
+        periodKey = com.example.data.local.EnergyPeriodEntity.buildKey(PeriodGranularity.DAY, "2026-12-15"),
+        granularity = PeriodGranularity.DAY.storageKey,
+        dateIso = "2026-12-15",
+        hoymilesKwh = 20.0,
+        hyxiKwh = 15.0,
+        totalKwh = 35.0,
+        hoymilesAvailable = true,
+        hyxiAvailable = true,
+        updatedAtMillis = 1L,
+        livoltekKwh = 24.24,
+        livoltekCharges = 2,
+        livoltekAvailable = true,
+      )
+    assertEquals(10.76, period.netBalanceKwh, 0.001)
+
+    val daily =
+      com.example.data.local.DailyHistoryEntity(
+        date = "2026-12-15",
+        hoymilesKwh = 10.0,
+        hyxiKwh = 8.0,
+        totalKwh = 18.0,
+        updatedAt = 1L,
+        livoltekKwh = 24.0,
+        livoltekCharges = 1,
+      )
+    assertEquals(-6.0, daily.netBalanceKwh, 0.001)
+
+    val uiState =
+      com.example.ui.SolarDashboardUiState(
+        totalEnergyTodayKwh = 30.5,
+        solarMonthTotalKwh = 600.0,
+        livoltek =
+          com.example.ui.WallboxSnapshot(
+            energyTodayKwh = 12.0,
+            energyMonthKwh = 662.55,
+            isConfigured = true,
+            isAvailable = true,
+          ),
+      )
+    assertEquals(18.5, uiState.netBalanceTodayKwh, 0.001)
+    assertEquals(-62.55, uiState.netBalanceMonthKwh, 0.001)
+  }
+
+  @Test
+  fun activePeriods_excludes_future_dates_in_current_month() {
+    val todayCal = java.util.Calendar.getInstance()
+    val sdf = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
+    val todayIso = sdf.format(todayCal.time)
+    val monthIso = todayIso.take(7)
+    val tomorrowCal = (todayCal.clone() as java.util.Calendar).apply { add(java.util.Calendar.DAY_OF_YEAR, 1) }
+    val tomorrowIso = sdf.format(tomorrowCal.time)
+    val nextMonthCal = (todayCal.clone() as java.util.Calendar).apply {
+      set(java.util.Calendar.DAY_OF_MONTH, getActualMaximum(java.util.Calendar.DAY_OF_MONTH))
+    }
+    val endOfMonthIso = sdf.format(nextMonthCal.time)
+
+    fun dayEntity(date: String) =
+      com.example.data.local.EnergyPeriodEntity(
+        periodKey = com.example.data.local.EnergyPeriodEntity.buildKey(PeriodGranularity.DAY, date),
+        granularity = PeriodGranularity.DAY.storageKey,
+        dateIso = date,
+        hoymilesKwh = 10.0,
+        hyxiKwh = 5.0,
+        totalKwh = 15.0,
+        hoymilesAvailable = true,
+        hyxiAvailable = true,
+        updatedAtMillis = 1L,
+      )
+
+    val state =
+      com.example.ui.SolarDashboardUiState(
+        selectedPeriodGranularity = PeriodGranularity.DAY,
+        selectedMonthIso = monthIso,
+        dailyPeriods =
+          listOfNotNull(
+            dayEntity("$monthIso-01"),
+            dayEntity(todayIso),
+            tomorrowIso.takeIf { it.startsWith("$monthIso-") && it > todayIso }?.let(::dayEntity),
+            endOfMonthIso.takeIf { it > todayIso }?.let(::dayEntity),
+          ).distinctBy { it.dateIso },
+      )
+
+    val visibleDates = state.activePeriods.map { it.dateIso }
+    assertTrue(visibleDates.contains("$monthIso-01"))
+    assertTrue(visibleDates.contains(todayIso))
+    assertTrue(visibleDates.all { it <= todayIso })
+  }
+
+  @Test
+  fun livoltek_aggregates_duplicate_dates_and_normalizes_timestamps() {
+    val gson = NetworkClients.createApiGson()
+    val json =
+      """
+      {
+        "msg_code": "operate.success",
+        "data": [
+          {"dateTime": "2026-12-18 00:00:00", "chargeEnergy": "18.50", "chargeNum": 1, "chargeTime": "3.20"},
+          {"dateTime": "2026-12-18", "chargeEnergy": "0.00", "chargeNum": 0, "chargeTime": "0.00"},
+          {"dateTime": "2026-12-18", "chargeEnergy": "4.25", "chargeNum": 1, "chargeTime": "0.80"}
+        ]
+      }
+      """.trimIndent()
+    val resp = gson.fromJson(json, com.example.data.remote.LivoltekChargingSampleResponse::class.java)
+    val aggregated =
+      com.example.data.remote.LivoltekChargingSampleResponse.aggregateByDate(
+        resp.extractParsedSamples()
+      )
+    assertEquals(1, aggregated.size)
+    val dec18 = aggregated["2026-12-18"]!!
+    assertEquals(22.75, dec18.chargeEnergyKwh, 0.001)
+    assertEquals(2, dec18.chargeNum)
+    assertEquals(4.00, dec18.chargeTimeHours, 0.001)
+  }
+
+  @Test
+  fun tuya_sign_interceptor_sorts_query_params_and_uses_uppercase_hmac_sha256() {
+    val unsortedUrl =
+      "https://openapi.tuyaus.com/v2.0/cloud/thing/dev123/report-logs?size=10&start_time=100&codes=forward_energy_total&end_time=200"
+        .toHttpUrl()
+    val sortedRelative =
+      com.example.data.remote.TuyaSignInterceptor.buildSortedRelativeUrl(unsortedUrl)
+    assertEquals(
+      "/v2.0/cloud/thing/dev123/report-logs?codes=forward_energy_total&end_time=200&size=10&start_time=100",
+      sortedRelative,
+    )
+
+    val stringToSign =
+      com.example.data.remote.TuyaSignInterceptor.buildStringToSign("GET", sortedRelative)
+    assertEquals(
+      "GET\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n\n$sortedRelative",
+      stringToSign,
+    )
+
+    val signature =
+      com.example.data.remote.TuyaSignInterceptor.computeSignature(
+        clientId = "cid_abc",
+        accessToken = "tok_xyz",
+        timestamp = "1700000000000",
+        nonce = "nonce-1234",
+        stringToSign = stringToSign,
+        clientSecret = "secret_key",
+      )
+    assertEquals(64, signature.length)
+    assertEquals(signature.uppercase(), signature)
+    assertTrue(signature.all { it in '0'..'9' || it in 'A'..'F' })
+
+    // Verify token request omits access_token header while API request includes it
+    val authContext =
+      com.example.data.remote.TuyaAuthContext().apply {
+        clientId = "cid_abc"
+        clientSecret = "secret_key"
+        accessToken = "tok_xyz"
+        tokenExpiresAtMillis = System.currentTimeMillis() + 600_000L
+      }
+    val interceptor =
+      com.example.data.remote.TuyaSignInterceptor(
+        authContext = authContext,
+        timestampProvider = { "1700000000000" },
+        nonceProvider = { "nonce-1234" },
+      )
+
+    var tokenHeaders: okhttp3.Headers? = null
+    val tokenChain =
+      object : Interceptor.Chain {
+        override fun request(): Request =
+          Request.Builder().url("https://openapi.tuyaus.com/v1.0/token?grant_type=1").get().build()
+
+        override fun proceed(request: Request): Response {
+          tokenHeaders = request.headers
+          return Response.Builder()
+            .request(request)
+            .protocol(Protocol.HTTP_1_1)
+            .code(200)
+            .message("OK")
+            .body("{}".toResponseBody(null))
+            .build()
+        }
+
+        override fun connection(): okhttp3.Connection? = null
+        override fun call(): okhttp3.Call = throw UnsupportedOperationException()
+        override fun connectTimeoutMillis(): Int = 1000
+        override fun withConnectTimeout(timeout: Int, unit: TimeUnit) = this
+        override fun readTimeoutMillis(): Int = 1000
+        override fun withReadTimeout(timeout: Int, unit: TimeUnit) = this
+        override fun writeTimeoutMillis(): Int = 1000
+        override fun withWriteTimeout(timeout: Int, unit: TimeUnit) = this
+      }
+    interceptor.intercept(tokenChain)
+    assertNull(tokenHeaders?.get("access_token"))
+    assertEquals("HMAC-SHA256", tokenHeaders?.get("sign_method"))
+    assertEquals("cid_abc", tokenHeaders?.get("client_id"))
+
+    var apiHeaders: okhttp3.Headers? = null
+    val apiChain =
+      object : Interceptor.Chain {
+        override fun request(): Request = Request.Builder().url(unsortedUrl).get().build()
+
+        override fun proceed(request: Request): Response {
+          apiHeaders = request.headers
+          return Response.Builder()
+            .request(request)
+            .protocol(Protocol.HTTP_1_1)
+            .code(200)
+            .message("OK")
+            .body("{}".toResponseBody(null))
+            .build()
+        }
+
+        override fun connection(): okhttp3.Connection? = null
+        override fun call(): okhttp3.Call = throw UnsupportedOperationException()
+        override fun connectTimeoutMillis(): Int = 1000
+        override fun withConnectTimeout(timeout: Int, unit: TimeUnit) = this
+        override fun readTimeoutMillis(): Int = 1000
+        override fun withReadTimeout(timeout: Int, unit: TimeUnit) = this
+        override fun writeTimeoutMillis(): Int = 1000
+        override fun withWriteTimeout(timeout: Int, unit: TimeUnit) = this
+      }
+    interceptor.intercept(apiChain)
+    assertEquals("tok_xyz", apiHeaders?.get("access_token"))
+    assertEquals(signature, apiHeaders?.get("sign"))
+  }
+
+  @Test
+  fun tuya_shadow_properties_scales_realtime_metrics_correctly() {
+    val gson = NetworkClients.createApiGson()
+    val json =
+      """
+      {
+        "success": true,
+        "result": {
+          "properties": [
+            {"code": "total_power", "value": -12550},
+            {"code": "power_a", "value": -6000},
+            {"code": "power_b", "value": -6550},
+            {"code": "voltage_a", "value": 2205},
+            {"code": "current_a", "value": 2720},
+            {"code": "current_b", "value": 2970},
+            {"code": "forward_energy_total", "value": 123456},
+            {"code": "reverse_energy_total", "value": 654321}
+          ]
+        }
+      }
+      """.trimIndent()
+    val resp = gson.fromJson(json, com.example.data.remote.TuyaShadowPropertiesResponse::class.java)
+    val metrics = resp.extractRealtimeMetrics(updatedAtMillis = 999L)!!
+    assertEquals(-1255.0, metrics.totalPowerWatts, 0.001)
+    assertEquals(-600.0, metrics.phaseAPowerWatts, 0.001)
+    assertEquals(-655.0, metrics.phaseBPowerWatts, 0.001)
+    assertEquals(220.5, metrics.voltageVolts, 0.001)
+    assertEquals(2.72, metrics.phaseACurrentAmps, 0.001)
+    assertEquals(2.97, metrics.phaseBCurrentAmps, 0.001)
+    assertEquals(1234.56, metrics.forwardEnergyTotalKwh, 0.001)
+    assertEquals(6543.21, metrics.reverseEnergyTotalKwh, 0.001)
+    assertEquals(999L, metrics.updatedAtMillis)
+  }
+
+  @Test
+  fun tuya_day_windows_and_daily_totals_compute_import_and_export_deltas() {
+    val saoPaulo = java.time.ZoneId.of("America/Sao_Paulo")
+    val nowMs = java.time.LocalDateTime.of(2026, 12, 19, 14, 30).atZone(saoPaulo).toInstant().toEpochMilli()
+
+    val pastWindows =
+      com.example.data.remote.TuyaDataUtils.buildDayWindows(
+        dateIso = "2026-12-18",
+        nowMillis = nowMs,
+      )
+    val expectedPastStart =
+      java.time.LocalDateTime.of(2026, 12, 18, 0, 0, 0).atZone(saoPaulo).toInstant().toEpochMilli()
+    val expectedPastStartEnd =
+      java.time.LocalDateTime.of(2026, 12, 18, 1, 0, 0).atZone(saoPaulo).toInstant().toEpochMilli()
+    val expectedPastEndFrom =
+      java.time.LocalDateTime.of(2026, 12, 18, 22, 30, 0).atZone(saoPaulo).toInstant().toEpochMilli()
+    assertEquals(expectedPastStart, pastWindows.startWindowFromMs)
+    assertEquals(expectedPastStartEnd, pastWindows.startWindowToMs)
+    assertEquals(expectedPastEndFrom, pastWindows.endWindowFromMs)
+    assertTrue(pastWindows.endWindowToMs > expectedPastEndFrom)
+
+    val todayWindows =
+      com.example.data.remote.TuyaDataUtils.buildDayWindows(
+        dateIso = "2026-12-19",
+        nowMillis = nowMs,
+      )
+    assertEquals(nowMs, todayWindows.endWindowToMs)
+    assertEquals(nowMs - 3_600_000L, todayWindows.endWindowFromMs)
+
+    val gson = NetworkClients.createApiGson()
+    val startJson =
+      """
+      {
+        "success": true,
+        "result": {
+          "logs": [
+            {"code": "forward_energy_total", "value": "10000"},
+            {"code": "forward_energy_total", "value": 9950},
+            {"code": "reverse_energy_total", "value": 50000}
+          ]
+        }
+      }
+      """.trimIndent()
+    val endJson =
+      """
+      {
+        "success": true,
+        "result": {
+          "logs": [
+            {"code": "forward_energy_total", "value": 11250},
+            {"code": "reverse_energy_total", "value": 52480}
+          ]
+        }
+      }
+      """.trimIndent()
+    val startResp = gson.fromJson(startJson, com.example.data.remote.TuyaReportLogsResponse::class.java)
+    val endResp = gson.fromJson(endJson, com.example.data.remote.TuyaReportLogsResponse::class.java)
+    val totals =
+      com.example.data.remote.TuyaDataUtils.computeDailyTotals(
+        dateIso = "2026-12-18",
+        startLogs = startResp,
+        endLogs = endResp,
+      )!!
+    assertEquals(13.0, totals.importKwh, 0.001)
+    assertEquals(24.8, totals.exportKwh, 0.001)
+  }
+
+  @Test
+  fun dashboard_house_consumption_uses_cumulative_energy_balance_and_matching_days() {
+    val todayIso =
+      java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date())
+    val state =
+      com.example.ui.SolarDashboardUiState(
+        totalEnergyTodayKwh = 20.0,
+        solarMonthTotalKwh = 300.0,
+        tuya =
+          com.example.ui.TuyaMeterSnapshot(
+            importTodayKwh = 5.0,
+            exportTodayKwh = 8.0,
+            importMonthKwh = 10.0,
+            exportMonthKwh = 14.0,
+          ),
+        dailyPeriods =
+          listOf(
+            com.example.data.local.EnergyPeriodEntity(
+              periodKey = "DAY:$todayIso",
+              granularity = com.example.data.local.PeriodGranularity.DAY.storageKey,
+              dateIso = todayIso,
+              hoymilesKwh = 10.0,
+              hyxiKwh = 10.0,
+              totalKwh = 20.0,
+              hoymilesAvailable = true,
+              hyxiAvailable = true,
+              updatedAtMillis = 1L,
+              tuyaImportKwh = 5.0,
+              tuyaExportKwh = 8.0,
+              tuyaAvailable = true,
+            ),
+          ),
+      )
+
+    assertEquals(17.0, state.houseConsumptionTodayKwh, 0.001)
+    assertEquals(60, state.selfConsumptionTodayPct)
+    // Uses matched days only instead of mixing 300 kWh full-month solar with 1-day Tuya logs
+    assertEquals(1, state.houseConsumptionMonthDayCount)
+    assertEquals(17.0, state.houseConsumptionMonthKwh, 0.001)
+    assertEquals(60, state.selfConsumptionMonthPct)
+  }
+
+  @Test
+  fun tuya_separate_code_daily_totals_and_shadow_fallback() {
+    val gson = NetworkClients.createApiGson()
+    val startForward =
+      gson.fromJson(
+        """{"success":true,"result":{"logs":[{"code":"forward_energy_total","value":20000}]}}""",
+        com.example.data.remote.TuyaReportLogsResponse::class.java,
+      )
+    val endForwardEmpty =
+      gson.fromJson(
+        """{"success":true,"result":{"logs":[]}}""",
+        com.example.data.remote.TuyaReportLogsResponse::class.java,
+      )
+    val startReverse =
+      gson.fromJson(
+        """{"success":true,"result":{"logs":[{"code":"reverse_energy_total","value":80000}]}}""",
+        com.example.data.remote.TuyaReportLogsResponse::class.java,
+      )
+    val endReverse =
+      gson.fromJson(
+        """{"success":true,"result":{"logs":[{"code":"reverse_energy_total","value":81550}]}}""",
+        com.example.data.remote.TuyaReportLogsResponse::class.java,
+      )
+
+    val totals =
+      com.example.data.remote.TuyaDataUtils.computeDailyTotalsFromSeparateLogs(
+        dateIso = "2026-12-19",
+        startForwardLogs = startForward,
+        endForwardLogs = endForwardEmpty,
+        startReverseLogs = startReverse,
+        endReverseLogs = endReverse,
+        fallbackEndForwardRaw = 20875.0,
+        fallbackEndReverseRaw = 81600.0,
+      )!!
+
+    assertEquals(8.75, totals.importKwh, 0.001)
+    assertEquals(16.0, totals.exportKwh, 0.001)
+
+    val saoPaulo = java.time.ZoneId.of("America/Sao_Paulo")
+    val nowMs =
+      java.time.LocalDateTime.of(2026, 12, 19, 14, 0, 0).atZone(saoPaulo).toInstant().toEpochMilli()
+    val windows =
+      com.example.data.remote.TuyaDataUtils.buildDayWindows(
+        dateIso = "2026-12-19",
+        nowMillis = nowMs,
+      )
+    val expectedFallbackEnd =
+      java.time.LocalDateTime.of(2026, 12, 19, 6, 0, 0).atZone(saoPaulo).toInstant().toEpochMilli()
+    assertEquals(expectedFallbackEnd, windows.fallbackStartWindowToMs)
+  }
 }
+

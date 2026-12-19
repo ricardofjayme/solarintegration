@@ -17,6 +17,17 @@ data class CachedHyxiSession(
   val tokenType: String = "Bearer",
 )
 
+data class CachedLivoltekSession(
+  val accessToken: String,
+  val ownerId: Long,
+  val sessionExpiryTimeMillis: Long,
+)
+
+data class CachedTuyaSession(
+  val accessToken: String,
+  val expiresAtMillis: Long,
+)
+
 interface CredentialsStore {
   val credentialsFlow: StateFlow<SolarCredentials>
 
@@ -55,6 +66,18 @@ interface CredentialsStore {
   fun getHyxiCooldownUntilMillis(): Long
 
   fun setHyxiCooldownUntilMillis(untilMillis: Long)
+
+  fun getCachedLivoltekSession(username: String, nowMillis: Long): CachedLivoltekSession?
+
+  fun saveCachedLivoltekSession(username: String, session: CachedLivoltekSession)
+
+  fun clearCachedLivoltekSession()
+
+  fun getCachedTuyaSession(clientId: String, baseUrl: String, nowMillis: Long): CachedTuyaSession?
+
+  fun saveCachedTuyaSession(clientId: String, baseUrl: String, session: CachedTuyaSession)
+
+  fun clearCachedTuyaSession()
 
   val insightsDateRangeFlow: StateFlow<InsightsDateRange>
 
@@ -104,6 +127,12 @@ class EncryptedCredentialsStorage(context: Context) : CredentialsStore {
         hoymilesUsername = credentials.hoymilesUsername.trim(),
         hoymilesPassword = credentials.hoymilesPassword,
         hoymilesStationId = credentials.hoymilesStationId.trim(),
+        livoltekUsername = credentials.livoltekUsername.trim(),
+        livoltekPassword = credentials.livoltekPassword,
+        tuyaBaseUrl = normalizeTuyaBaseUrl(credentials.tuyaBaseUrl),
+        tuyaClientId = credentials.tuyaClientId.trim(),
+        tuyaClientSecret = credentials.tuyaClientSecret.trim(),
+        tuyaDeviceId = credentials.tuyaDeviceId.trim(),
       )
     sharedPreferences
       .edit()
@@ -114,6 +143,12 @@ class EncryptedCredentialsStorage(context: Context) : CredentialsStore {
       .putString(KEY_HOYMILES_USER, sanitized.hoymilesUsername)
       .putString(KEY_HOYMILES_PASS, sanitized.hoymilesPassword)
       .putString(KEY_HOYMILES_SID, sanitized.hoymilesStationId)
+      .putString(KEY_LIVOLTEK_USER, sanitized.livoltekUsername)
+      .putString(KEY_LIVOLTEK_PASS, sanitized.livoltekPassword)
+      .putString(KEY_TUYA_BASE_URL, sanitized.tuyaBaseUrl)
+      .putString(KEY_TUYA_CLIENT_ID, sanitized.tuyaClientId)
+      .putString(KEY_TUYA_CLIENT_SECRET, sanitized.tuyaClientSecret)
+      .putString(KEY_TUYA_DEVICE_ID, sanitized.tuyaDeviceId)
       .apply()
     _credentialsFlow.value = sanitized
   }
@@ -125,6 +160,11 @@ class EncryptedCredentialsStorage(context: Context) : CredentialsStore {
         BuildConfig.HOYMILES_SID,
         BuildConfig.HYXI_USERNAME,
         BuildConfig.HYXI_PASSWORD,
+        BuildConfig.LIVOLTEK_USER,
+        BuildConfig.LIVOLTEK_PASS,
+        BuildConfig.TUYA_CLIENT_ID,
+        BuildConfig.TUYA_CLIENT_SECRET,
+        BuildConfig.TUYA_DEVICE_ID,
       )
       .any { validSecretOrEmpty(it).isNotEmpty() }
   }
@@ -221,6 +261,89 @@ class EncryptedCredentialsStorage(context: Context) : CredentialsStore {
     sharedPreferences.edit().putLong(KEY_HYXI_COOLDOWN_UNTIL, untilMillis).apply()
   }
 
+  override fun getCachedLivoltekSession(
+    username: String,
+    nowMillis: Long,
+  ): CachedLivoltekSession? {
+    val identity = username.trim()
+    val storedIdentity = sharedPreferences.getString(KEY_LIVOLTEK_CACHED_IDENTITY, "").orEmpty()
+    val token = sharedPreferences.getString(KEY_LIVOLTEK_ACCESS_TOKEN, "").orEmpty()
+    val ownerId = sharedPreferences.getLong(KEY_LIVOLTEK_OWNER_ID, 0L)
+    val expiresAt = sharedPreferences.getLong(KEY_LIVOLTEK_SESSION_EXPIRY_TIME, 0L)
+    if (
+      identity.isBlank() ||
+        storedIdentity != identity ||
+        token.isBlank() ||
+        ownerId <= 0L
+    ) {
+      return null
+    }
+    // Keep a small safety buffer (60s) before expiry
+    if (expiresAt > 0L && nowMillis >= (expiresAt - 60_000L)) return null
+    return CachedLivoltekSession(
+      accessToken = token,
+      ownerId = ownerId,
+      sessionExpiryTimeMillis = expiresAt,
+    )
+  }
+
+  override fun saveCachedLivoltekSession(username: String, session: CachedLivoltekSession) {
+    sharedPreferences
+      .edit()
+      .putString(KEY_LIVOLTEK_CACHED_IDENTITY, username.trim())
+      .putString(KEY_LIVOLTEK_ACCESS_TOKEN, session.accessToken)
+      .putLong(KEY_LIVOLTEK_OWNER_ID, session.ownerId)
+      .putLong(KEY_LIVOLTEK_SESSION_EXPIRY_TIME, session.sessionExpiryTimeMillis)
+      .apply()
+  }
+
+  override fun clearCachedLivoltekSession() {
+    sharedPreferences
+      .edit()
+      .remove(KEY_LIVOLTEK_CACHED_IDENTITY)
+      .remove(KEY_LIVOLTEK_ACCESS_TOKEN)
+      .remove(KEY_LIVOLTEK_OWNER_ID)
+      .remove(KEY_LIVOLTEK_SESSION_EXPIRY_TIME)
+      .apply()
+  }
+
+  override fun getCachedTuyaSession(
+    clientId: String,
+    baseUrl: String,
+    nowMillis: Long,
+  ): CachedTuyaSession? {
+    val identity = "${clientId.trim()}|${normalizeTuyaBaseUrl(baseUrl)}"
+    val storedIdentity = sharedPreferences.getString(KEY_TUYA_CACHED_IDENTITY, "").orEmpty()
+    val token = sharedPreferences.getString(KEY_TUYA_ACCESS_TOKEN, "").orEmpty()
+    val expiresAt = sharedPreferences.getLong(KEY_TUYA_TOKEN_EXPIRES_AT, 0L)
+    if (identity.isBlank() || storedIdentity != identity || token.isBlank()) return null
+    if (nowMillis >= (expiresAt - 60_000L)) return null
+    return CachedTuyaSession(accessToken = token, expiresAtMillis = expiresAt)
+  }
+
+  override fun saveCachedTuyaSession(
+    clientId: String,
+    baseUrl: String,
+    session: CachedTuyaSession,
+  ) {
+    val identity = "${clientId.trim()}|${normalizeTuyaBaseUrl(baseUrl)}"
+    sharedPreferences
+      .edit()
+      .putString(KEY_TUYA_CACHED_IDENTITY, identity)
+      .putString(KEY_TUYA_ACCESS_TOKEN, session.accessToken)
+      .putLong(KEY_TUYA_TOKEN_EXPIRES_AT, session.expiresAtMillis)
+      .apply()
+  }
+
+  override fun clearCachedTuyaSession() {
+    sharedPreferences
+      .edit()
+      .remove(KEY_TUYA_CACHED_IDENTITY)
+      .remove(KEY_TUYA_ACCESS_TOKEN)
+      .remove(KEY_TUYA_TOKEN_EXPIRES_AT)
+      .apply()
+  }
+
   private fun readFromPrefsWithSecretFallback(): SolarCredentials {
     val secrets = readBuildConfigSecrets()
     val storedBaseUrl = sharedPreferences.getString(KEY_HYXI_BASE_URL, "").orEmpty()
@@ -230,6 +353,12 @@ class EncryptedCredentialsStorage(context: Context) : CredentialsStore {
     val storedHoyUser = sharedPreferences.getString(KEY_HOYMILES_USER, "").orEmpty()
     val storedHoyPass = sharedPreferences.getString(KEY_HOYMILES_PASS, "").orEmpty()
     val storedHoySid = sharedPreferences.getString(KEY_HOYMILES_SID, "").orEmpty()
+    val storedLivoltekUser = sharedPreferences.getString(KEY_LIVOLTEK_USER, "").orEmpty()
+    val storedLivoltekPass = sharedPreferences.getString(KEY_LIVOLTEK_PASS, "").orEmpty()
+    val storedTuyaBaseUrl = sharedPreferences.getString(KEY_TUYA_BASE_URL, "").orEmpty()
+    val storedTuyaClientId = sharedPreferences.getString(KEY_TUYA_CLIENT_ID, "").orEmpty()
+    val storedTuyaClientSecret = sharedPreferences.getString(KEY_TUYA_CLIENT_SECRET, "").orEmpty()
+    val storedTuyaDeviceId = sharedPreferences.getString(KEY_TUYA_DEVICE_ID, "").orEmpty()
 
     return SolarCredentials(
       hyxiBaseUrl = normalizeBaseUrl(storedBaseUrl.ifBlank { secrets.hyxiBaseUrl }),
@@ -239,6 +368,12 @@ class EncryptedCredentialsStorage(context: Context) : CredentialsStore {
       hoymilesUsername = storedHoyUser.ifBlank { secrets.hoymilesUsername },
       hoymilesPassword = storedHoyPass.ifEmpty { secrets.hoymilesPassword },
       hoymilesStationId = storedHoySid.ifBlank { secrets.hoymilesStationId },
+      livoltekUsername = storedLivoltekUser.ifBlank { secrets.livoltekUsername },
+      livoltekPassword = storedLivoltekPass.ifEmpty { secrets.livoltekPassword },
+      tuyaBaseUrl = normalizeTuyaBaseUrl(storedTuyaBaseUrl.ifBlank { secrets.tuyaBaseUrl }),
+      tuyaClientId = storedTuyaClientId.ifBlank { secrets.tuyaClientId },
+      tuyaClientSecret = storedTuyaClientSecret.ifBlank { secrets.tuyaClientSecret },
+      tuyaDeviceId = storedTuyaDeviceId.ifBlank { secrets.tuyaDeviceId },
     )
   }
 
@@ -251,6 +386,12 @@ class EncryptedCredentialsStorage(context: Context) : CredentialsStore {
       hoymilesUsername = validSecretOrEmpty(BuildConfig.HOYMILES_USER).trim(),
       hoymilesPassword = validSecretOrEmpty(BuildConfig.HOYMILES_PASS),
       hoymilesStationId = validSecretOrEmpty(BuildConfig.HOYMILES_SID).trim(),
+      livoltekUsername = validSecretOrEmpty(BuildConfig.LIVOLTEK_USER).trim(),
+      livoltekPassword = validSecretOrEmpty(BuildConfig.LIVOLTEK_PASS),
+      tuyaBaseUrl = normalizeTuyaBaseUrl(validSecretOrEmpty(BuildConfig.TUYA_BASE_URL)),
+      tuyaClientId = validSecretOrEmpty(BuildConfig.TUYA_CLIENT_ID).trim(),
+      tuyaClientSecret = validSecretOrEmpty(BuildConfig.TUYA_CLIENT_SECRET).trim(),
+      tuyaDeviceId = validSecretOrEmpty(BuildConfig.TUYA_DEVICE_ID).trim(),
     )
   }
 
@@ -286,6 +427,19 @@ class EncryptedCredentialsStorage(context: Context) : CredentialsStore {
     private const val KEY_INSIGHTS_START_DATE = "insights_start_date_iso"
     private const val KEY_INSIGHTS_END_DATE = "insights_end_date_iso"
     private const val KEY_INSIGHTS_USE_TODAY_END = "insights_use_today_end"
+    private const val KEY_LIVOLTEK_USER = "livoltek_username"
+    private const val KEY_LIVOLTEK_PASS = "livoltek_password"
+    private const val KEY_LIVOLTEK_ACCESS_TOKEN = "livoltek_access_token"
+    private const val KEY_LIVOLTEK_OWNER_ID = "livoltek_owner_id"
+    private const val KEY_LIVOLTEK_SESSION_EXPIRY_TIME = "livoltek_session_expiry_time"
+    private const val KEY_LIVOLTEK_CACHED_IDENTITY = "livoltek_cached_identity"
+    private const val KEY_TUYA_BASE_URL = "tuya_base_url"
+    private const val KEY_TUYA_CLIENT_ID = "tuya_client_id"
+    private const val KEY_TUYA_CLIENT_SECRET = "tuya_client_secret"
+    private const val KEY_TUYA_DEVICE_ID = "tuya_device_id"
+    private const val KEY_TUYA_ACCESS_TOKEN = "tuya_access_token"
+    private const val KEY_TUYA_TOKEN_EXPIRES_AT = "tuya_token_expires_at"
+    private const val KEY_TUYA_CACHED_IDENTITY = "tuya_cached_identity"
 
     private val ISO_DATE_REGEX = Regex("""^\d{4}-\d{2}-\d{2}$""")
 
@@ -324,6 +478,17 @@ class EncryptedCredentialsStorage(context: Context) : CredentialsStore {
       } else {
         "$canonicalHost/gfnbqgateway/"
       }
+    }
+
+    fun normalizeTuyaBaseUrl(raw: String): String {
+      val trimmed = raw.trim().ifEmpty { return SolarCredentials.DEFAULT_TUYA_BASE_URL }
+      val withScheme =
+        if (trimmed.startsWith("https://") || trimmed.startsWith("http://")) trimmed
+        else "https://$trimmed"
+      val httpsUrl =
+        if (withScheme.startsWith("http://")) "https://${withScheme.removePrefix("http://")}"
+        else withScheme
+      return httpsUrl.trimEnd('/') + "/"
     }
 
     fun normalizeNodeCode(raw: String): String {

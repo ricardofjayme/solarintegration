@@ -8,6 +8,12 @@ data class SolarCredentials(
   val hoymilesUsername: String = "",
   val hoymilesPassword: String = "",
   val hoymilesStationId: String = "",
+  val livoltekUsername: String = "",
+  val livoltekPassword: String = "",
+  val tuyaBaseUrl: String = DEFAULT_TUYA_BASE_URL,
+  val tuyaClientId: String = "",
+  val tuyaClientSecret: String = "",
+  val tuyaDeviceId: String = "",
 ) {
   val isHyxiConfigured: Boolean
     get() = hyxiUsername.isNotBlank() && hyxiPassword.isNotBlank()
@@ -18,12 +24,25 @@ data class SolarCredentials(
         hoymilesPassword.isNotBlank() &&
         hoymilesStationId.trim().toLongOrNull() != null
 
-  val hasAnyConfigured: Boolean
+  val isLivoltekConfigured: Boolean
+    get() = livoltekUsername.isNotBlank() && livoltekPassword.isNotBlank()
+
+  val isTuyaConfigured: Boolean
+    get() =
+      tuyaClientId.isNotBlank() &&
+        tuyaClientSecret.isNotBlank() &&
+        tuyaDeviceId.isNotBlank()
+
+  val hasAnySolarConfigured: Boolean
     get() = isHyxiConfigured || isHoymilesConfigured
+
+  val hasAnyConfigured: Boolean
+    get() = isHyxiConfigured || isHoymilesConfigured || isLivoltekConfigured || isTuyaConfigured
 
   companion object {
     const val DEFAULT_HYXI_BASE_URL = "https://www.hyxicloud.com/gfnbqgateway/"
     const val DEFAULT_HYXI_NODE_CODE = "EU"
+    const val DEFAULT_TUYA_BASE_URL = "https://openapi.tuyaus.com/"
   }
 }
 

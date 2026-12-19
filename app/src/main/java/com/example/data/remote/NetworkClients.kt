@@ -97,6 +97,61 @@ class NetworkClients {
     }
   }
 
+  private val livoltekClient: OkHttpClient =
+    OkHttpClient.Builder()
+      .connectTimeout(15, TimeUnit.SECONDS)
+      .readTimeout(20, TimeUnit.SECONDS)
+      .writeTimeout(15, TimeUnit.SECONDS)
+      .addInterceptor(loggingInterceptor)
+      .build()
+
+  val livoltekApiService: LivoltekApiService =
+    Retrofit.Builder()
+      .baseUrl(LivoltekApiService.BASE_URL)
+      .client(livoltekClient)
+      .addConverterFactory(GsonConverterFactory.create(apiGson))
+      .build()
+      .create(LivoltekApiService::class.java)
+
+  val tuyaAuthContext = TuyaAuthContext()
+
+  private val tuyaClient: OkHttpClient =
+    OkHttpClient.Builder()
+      .connectTimeout(15, TimeUnit.SECONDS)
+      .readTimeout(20, TimeUnit.SECONDS)
+      .writeTimeout(15, TimeUnit.SECONDS)
+      .addInterceptor(TuyaSignInterceptor(tuyaAuthContext))
+      .addInterceptor(loggingInterceptor)
+      .build()
+
+  @Volatile private var cachedTuyaBaseUrl: String? = null
+  @Volatile private var cachedTuyaService: TuyaApiService? = null
+
+  fun getTuyaApiService(baseUrl: String): TuyaApiService {
+    val normalized = EncryptedCredentialsStorage.normalizeTuyaBaseUrl(baseUrl)
+    val existing = cachedTuyaService
+    if (existing != null && cachedTuyaBaseUrl == normalized) {
+      return existing
+    }
+    return synchronized(this) {
+      val current = cachedTuyaService
+      if (current != null && cachedTuyaBaseUrl == normalized) {
+        current
+      } else {
+        Retrofit.Builder()
+          .baseUrl(normalized)
+          .client(tuyaClient)
+          .addConverterFactory(GsonConverterFactory.create(apiGson))
+          .build()
+          .create(TuyaApiService::class.java)
+          .also {
+            cachedTuyaBaseUrl = normalized
+            cachedTuyaService = it
+          }
+      }
+    }
+  }
+
   companion object {
     fun createApiGson(): Gson = GsonBuilder().disableHtmlEscaping().create()
   }

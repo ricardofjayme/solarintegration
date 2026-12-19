@@ -23,8 +23,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.SolarPower
+import androidx.compose.material.icons.rounded.Balance
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ElectricMeter
+import androidx.compose.material.icons.rounded.EvStation
+import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.WbSunny
 import androidx.compose.material3.Card
@@ -42,9 +46,11 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -58,20 +64,30 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.example.R
 import com.example.data.local.PeriodGranularity
 import com.example.data.preferences.InsightsDateRange
 import com.example.ui.PlantSnapshot
 import com.example.ui.SolarDashboardUiState
 import com.example.ui.SyncStatus
+import com.example.ui.TuyaMeterSnapshot
+import com.example.ui.WallboxSnapshot
 import com.example.ui.components.EnergyPeriodHistoryCard
 import com.example.ui.components.SolarFormatters
 import com.example.ui.components.SolarInsightsSection
 import com.example.ui.components.SolarTrendChartCard
+import com.example.ui.components.TuyaDailyBalanceCard
 import com.example.ui.theme.HyxiCyan
+import com.example.ui.theme.LivoltekViolet
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.SolarAmber
 import com.example.ui.theme.SolarEmerald
+import com.example.ui.theme.TuyaExportTeal
+import com.example.ui.theme.TuyaImportOrange
+import kotlinx.coroutines.delay
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -84,8 +100,21 @@ fun DashboardScreen(
   onNextPeriod: () -> Unit,
   onOpenSettings: () -> Unit,
   onSaveInsightsDateRange: (InsightsDateRange) -> Unit,
+  onRefreshTuyaRealtime: () -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
+  val lifecycleOwner = LocalLifecycleOwner.current
+  val currentOnRefreshTuyaRealtime by rememberUpdatedState(onRefreshTuyaRealtime)
+  LaunchedEffect(lifecycleOwner, uiState.tuya.isConfigured) {
+    if (!uiState.tuya.isConfigured) return@LaunchedEffect
+    lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+      while (true) {
+        delay(10_000L)
+        currentOnRefreshTuyaRealtime()
+      }
+    }
+  }
+
   PullToRefreshBox(
     isRefreshing = uiState.isRefreshing,
     onRefresh = onRefresh,
@@ -129,6 +158,44 @@ fun DashboardScreen(
           )
         }
 
+        item(key = "tuya_and_house") {
+          Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            TuyaMeterCard(
+              tuya = uiState.tuya,
+              onOpenSettings = onOpenSettings,
+              modifier = Modifier.fillMaxWidth().testTag("tuya_meter_card"),
+            )
+            if (uiState.tuya.isConfigured || uiState.hasTuyaMonthData || uiState.hasTuyaTodayData) {
+              HouseConsumptionEnergyCard(
+                hasTodayData = uiState.hasTuyaTodayData,
+                todayKwh = uiState.houseConsumptionTodayKwh,
+                todaySelfConsumptionPct = uiState.selfConsumptionTodayPct,
+                hasMonthData = uiState.hasTuyaMonthData,
+                monthKwh = uiState.houseConsumptionMonthKwh,
+                monthSelfConsumptionPct = uiState.selfConsumptionMonthPct,
+                monthDayCount = uiState.houseConsumptionMonthDayCount,
+                modifier = Modifier.fillMaxWidth().testTag("house_consumption_card"),
+              )
+            }
+          }
+        }
+
+        item(key = "wallbox_card") {
+          WallboxAndBalanceSection(
+            livoltek = uiState.livoltek,
+            solarTodayKwh = uiState.totalEnergyTodayKwh,
+            solarMonthKwh = uiState.solarMonthTotalKwh,
+            netBalanceTodayKwh = uiState.netBalanceTodayKwh,
+            netBalanceMonthKwh = uiState.netBalanceMonthKwh,
+            showBalance =
+              uiState.credentials.hasAnyConfigured ||
+                uiState.totalEnergyTodayKwh > 0.0 ||
+                uiState.solarMonthTotalKwh > 0.0 ||
+                uiState.livoltek.energyMonthKwh > 0.0,
+            onOpenSettings = onOpenSettings,
+          )
+        }
+
         item(key = "period_history") {
           EnergyPeriodHistoryCard(
             selectedGranularity = uiState.selectedPeriodGranularity,
@@ -150,6 +217,17 @@ fun DashboardScreen(
             onNextPeriod = onNextPeriod,
             onSyncHistory = onSyncHistoricalPeriods,
           )
+        }
+
+        if (
+          uiState.tuya.isConfigured ||
+            uiState.dailyPeriods.any {
+              it.tuyaAvailable || it.tuyaImportKwh > 0.0001 || it.tuyaExportKwh > 0.0001
+            }
+        ) {
+          item(key = "tuya_daily_balance") {
+            TuyaDailyBalanceCard(dailyPeriods = uiState.dailyPeriods)
+          }
         }
 
         item(key = "trend_chart") {
@@ -693,4 +771,748 @@ private fun PlantMetricCard(
       }
     }
   }
+}
+
+@Composable
+private fun WallboxAndBalanceSection(
+  livoltek: WallboxSnapshot,
+  solarTodayKwh: Double,
+  solarMonthKwh: Double,
+  netBalanceTodayKwh: Double,
+  netBalanceMonthKwh: Double,
+  showBalance: Boolean,
+  onOpenSettings: () -> Unit,
+) {
+  Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    WallboxMetricCard(
+      livoltek = livoltek,
+      onOpenSettings = onOpenSettings,
+      modifier = Modifier.fillMaxWidth().testTag("livoltek_wallbox_card"),
+    )
+    if (showBalance) {
+      NetBalanceCard(
+        solarTodayKwh = solarTodayKwh,
+        evTodayKwh = livoltek.energyTodayKwh,
+        solarMonthKwh = solarMonthKwh,
+        evMonthKwh = livoltek.energyMonthKwh,
+        netTodayKwh = netBalanceTodayKwh,
+        netMonthKwh = netBalanceMonthKwh,
+        modifier = Modifier.fillMaxWidth().testTag("net_balance_card"),
+      )
+    }
+  }
+}
+
+@Composable
+private fun WallboxMetricCard(
+  livoltek: WallboxSnapshot,
+  onOpenSettings: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  Card(
+    modifier = modifier,
+    shape = MaterialTheme.shapes.medium,
+    colors =
+      CardDefaults.cardColors(
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+      ),
+  ) {
+    Column(modifier = Modifier.padding(16.dp)) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          Box(
+            modifier =
+              Modifier.size(10.dp)
+                .clip(CircleShape)
+                .background(
+                  when {
+                    !livoltek.isConfigured -> MaterialTheme.colorScheme.outline
+                    livoltek.errorMessage != null -> MaterialTheme.colorScheme.error
+                    livoltek.isAvailable -> SolarEmerald
+                    else -> LivoltekViolet
+                  },
+                ),
+          )
+          Column {
+            Text(
+              text = stringResource(R.string.wallbox_card_title),
+              style = MaterialTheme.typography.titleMedium,
+              color = MaterialTheme.colorScheme.onSurface,
+            )
+            Text(
+              text = stringResource(R.string.wallbox_card_subtitle),
+              style = MaterialTheme.typography.labelMedium,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
+          }
+        }
+
+        Icon(
+          imageVector = Icons.Rounded.EvStation,
+          contentDescription = null,
+          tint = LivoltekViolet,
+        )
+      }
+
+      Spacer(modifier = Modifier.height(14.dp))
+
+      if (!livoltek.isConfigured) {
+        Text(
+          text = "Não configurado",
+          style = MaterialTheme.typography.bodyMedium,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        OutlinedButton(
+          onClick = onOpenSettings,
+          modifier = Modifier.minimumInteractiveComponentSize().testTag("livoltek_settings_cta"),
+        ) {
+          Text("Adicionar credenciais")
+        }
+      } else {
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+          Column(modifier = Modifier.weight(1f)) {
+            Text(
+              text = "Hoje",
+              style = MaterialTheme.typography.labelMedium,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+              text = SolarFormatters.formatKwh(livoltek.energyTodayKwh),
+              style =
+                MaterialTheme.typography.titleLarge.copy(
+                  fontFamily = MonoFontFamily,
+                  fontWeight = FontWeight.Bold,
+                ),
+              color = LivoltekViolet,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
+            val todaySessionsLabel =
+              formatSessionsAndHours(livoltek.chargesToday, livoltek.hoursToday)
+            Text(
+              text = todaySessionsLabel,
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
+          }
+
+          Column(horizontalAlignment = Alignment.End, modifier = Modifier.weight(1f)) {
+            Text(
+              text = "Mês atual",
+              style = MaterialTheme.typography.labelMedium,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+              text = SolarFormatters.formatKwh(livoltek.energyMonthKwh),
+              style =
+                MaterialTheme.typography.titleLarge.copy(
+                  fontFamily = MonoFontFamily,
+                  fontWeight = FontWeight.Bold,
+                ),
+              color = MaterialTheme.colorScheme.onSurface,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
+            val monthSessionsLabel =
+              formatSessionsAndHours(livoltek.chargesMonth, livoltek.hoursMonth)
+            Text(
+              text = monthSessionsLabel,
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
+          }
+        }
+
+        if (livoltek.errorMessage != null) {
+          Spacer(modifier = Modifier.height(8.dp))
+          Text(
+            text = livoltek.errorMessage,
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.error,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun NetBalanceCard(
+  solarTodayKwh: Double,
+  evTodayKwh: Double,
+  solarMonthKwh: Double,
+  evMonthKwh: Double,
+  netTodayKwh: Double,
+  netMonthKwh: Double,
+  modifier: Modifier = Modifier,
+) {
+  val todayColor = if (netTodayKwh >= -0.004) SolarEmerald else MaterialTheme.colorScheme.error
+  val monthColor = if (netMonthKwh >= -0.004) SolarEmerald else MaterialTheme.colorScheme.error
+
+  Card(
+    modifier = modifier,
+    shape = MaterialTheme.shapes.medium,
+    colors =
+      CardDefaults.cardColors(
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+      ),
+  ) {
+    Column(modifier = Modifier.padding(16.dp)) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Column(modifier = Modifier.weight(1f)) {
+          Text(
+            text = stringResource(R.string.net_balance_title),
+            style = MaterialTheme.typography.titleMedium,
+            color = MaterialTheme.colorScheme.onSurface,
+          )
+          Text(
+            text = stringResource(R.string.net_balance_subtitle),
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
+        Icon(
+          imageVector = Icons.Rounded.Balance,
+          contentDescription = null,
+          tint = monthColor,
+        )
+      }
+
+      Spacer(modifier = Modifier.height(12.dp))
+
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+      ) {
+        Surface(
+          color = MaterialTheme.colorScheme.surfaceContainer,
+          shape = MaterialTheme.shapes.small,
+          modifier = Modifier.weight(1f),
+        ) {
+          Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+            Text(
+              text = "Hoje",
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+              text = SolarFormatters.formatSignedKwh(netTodayKwh),
+              style =
+                MaterialTheme.typography.titleMedium.copy(
+                  fontFamily = MonoFontFamily,
+                  fontWeight = FontWeight.Bold,
+                ),
+              color = todayColor,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+              text = "Solar ${SolarFormatters.formatKwh(solarTodayKwh)} − EV ${SolarFormatters.formatKwh(evTodayKwh)}",
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
+          }
+        }
+
+        Surface(
+          color = MaterialTheme.colorScheme.surfaceContainer,
+          shape = MaterialTheme.shapes.small,
+          modifier = Modifier.weight(1f),
+        ) {
+          Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+            Text(
+              text = "Mês atual",
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+              text = SolarFormatters.formatSignedKwh(netMonthKwh),
+              style =
+                MaterialTheme.typography.titleMedium.copy(
+                  fontFamily = MonoFontFamily,
+                  fontWeight = FontWeight.Bold,
+                ),
+              color = monthColor,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+              text = "Solar ${SolarFormatters.formatKwh(solarMonthKwh)} − EV ${SolarFormatters.formatKwh(evMonthKwh)}",
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
+          }
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun HouseConsumptionEnergyCard(
+  hasTodayData: Boolean,
+  todayKwh: Double,
+  todaySelfConsumptionPct: Int?,
+  hasMonthData: Boolean,
+  monthKwh: Double,
+  monthSelfConsumptionPct: Int?,
+  monthDayCount: Int,
+  modifier: Modifier = Modifier,
+) {
+  val monthLabel =
+    when {
+      monthDayCount == 1 -> "Mês (1 dia)"
+      monthDayCount > 1 -> "Mês ($monthDayCount dias)"
+      else -> "Mês atual"
+    }
+
+  Card(
+    modifier = modifier,
+    shape = MaterialTheme.shapes.medium,
+    colors =
+      CardDefaults.cardColors(
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+      ),
+  ) {
+    Column(modifier = Modifier.padding(16.dp)) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Column(modifier = Modifier.weight(1f)) {
+          Text(
+            text = stringResource(R.string.house_consumption_title),
+            style = MaterialTheme.typography.titleMedium,
+            color = MaterialTheme.colorScheme.onSurface,
+          )
+          Text(
+            text = stringResource(R.string.house_consumption_subtitle),
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
+        Icon(
+          imageVector = Icons.Rounded.Home,
+          contentDescription = null,
+          tint = MaterialTheme.colorScheme.primary,
+        )
+      }
+
+      Spacer(modifier = Modifier.height(12.dp))
+
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+      ) {
+        HouseConsumptionPeriodTile(
+          label = "Hoje",
+          hasData = hasTodayData,
+          consumptionKwh = todayKwh,
+          selfConsumptionPct = todaySelfConsumptionPct,
+          emptyHint = "Aguardando Tuya",
+          modifier = Modifier.weight(1f),
+        )
+        HouseConsumptionPeriodTile(
+          label = monthLabel,
+          hasData = hasMonthData,
+          consumptionKwh = monthKwh,
+          selfConsumptionPct = monthSelfConsumptionPct,
+          emptyHint = "Sem logs no mês",
+          modifier = Modifier.weight(1f),
+        )
+      }
+    }
+  }
+}
+
+@Composable
+private fun HouseConsumptionPeriodTile(
+  label: String,
+  hasData: Boolean,
+  consumptionKwh: Double,
+  selfConsumptionPct: Int?,
+  emptyHint: String,
+  modifier: Modifier = Modifier,
+) {
+  Surface(
+    color = MaterialTheme.colorScheme.surfaceContainer,
+    shape = MaterialTheme.shapes.small,
+    modifier = modifier,
+  ) {
+    Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+      Text(
+        text = label,
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+      )
+      Text(
+        text = if (hasData) SolarFormatters.formatKwh(consumptionKwh) else "—",
+        style =
+          MaterialTheme.typography.titleMedium.copy(
+            fontFamily = MonoFontFamily,
+            fontWeight = FontWeight.Bold,
+          ),
+        color = MaterialTheme.colorScheme.onSurface,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+      )
+      if (!hasData) {
+        Text(
+          text = emptyHint,
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+      } else if (selfConsumptionPct != null) {
+        Spacer(modifier = Modifier.height(6.dp))
+        LinearProgressIndicator(
+          progress = { (selfConsumptionPct / 100f).coerceIn(0f, 1f) },
+          modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(3.dp)),
+          color = SolarEmerald,
+          trackColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+        )
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+          text = "Autoconsumo $selfConsumptionPct%",
+          style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+          color = SolarEmerald,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+      } else {
+        Text(
+          text = "Sem geração solar",
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+      }
+    }
+  }
+}
+
+@Composable
+private fun TuyaMeterCard(
+  tuya: TuyaMeterSnapshot,
+  onOpenSettings: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  val realtime = tuya.realtime
+  val powerW = realtime?.totalPowerWatts ?: 0.0
+  val isInjecting = powerW < -1.0
+  val liveColor =
+    when {
+      realtime == null -> MaterialTheme.colorScheme.onSurfaceVariant
+      isInjecting -> TuyaExportTeal
+      powerW > 1.0 -> TuyaImportOrange
+      else -> SolarEmerald
+    }
+  val liveBadgeText =
+    when {
+      realtime == null -> "Sem leitura ao vivo"
+      isInjecting -> "Injetando ${SolarFormatters.formatWatts(kotlin.math.abs(powerW))}"
+      powerW > 1.0 -> "Importando ${SolarFormatters.formatWatts(powerW)}"
+      else -> "Equilíbrio (0 W)"
+    }
+
+  Card(
+    modifier = modifier,
+    shape = MaterialTheme.shapes.medium,
+    colors =
+      CardDefaults.cardColors(
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+      ),
+  ) {
+    Column(modifier = Modifier.padding(16.dp)) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          modifier = Modifier.weight(1f),
+        ) {
+          Box(
+            modifier =
+              Modifier.size(10.dp)
+                .clip(CircleShape)
+                .background(
+                  when {
+                    !tuya.isConfigured -> MaterialTheme.colorScheme.outline
+                    tuya.errorMessage != null -> MaterialTheme.colorScheme.error
+                    tuya.isAvailable -> SolarEmerald
+                    else -> TuyaImportOrange
+                  },
+                ),
+          )
+          Column {
+            Text(
+              text = stringResource(R.string.tuya_card_title),
+              style = MaterialTheme.typography.titleMedium,
+              color = MaterialTheme.colorScheme.onSurface,
+            )
+            Text(
+              text = stringResource(R.string.tuya_card_subtitle),
+              style = MaterialTheme.typography.labelMedium,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
+          }
+        }
+        Icon(
+          imageVector = Icons.Rounded.ElectricMeter,
+          contentDescription = null,
+          tint = TuyaImportOrange,
+        )
+      }
+
+      Spacer(modifier = Modifier.height(12.dp))
+
+      if (!tuya.isConfigured) {
+        Text(
+          text = "Não configurado",
+          style = MaterialTheme.typography.bodyMedium,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        OutlinedButton(
+          onClick = onOpenSettings,
+          modifier = Modifier.minimumInteractiveComponentSize().testTag("tuya_settings_cta"),
+        ) {
+          Text("Adicionar credenciais")
+        }
+      } else {
+        Surface(
+          color = liveColor.copy(alpha = 0.14f),
+          shape = MaterialTheme.shapes.small,
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Column(modifier = Modifier.weight(1f)) {
+              Text(
+                text = liveBadgeText,
+                style =
+                  MaterialTheme.typography.titleSmall.copy(
+                    fontFamily = MonoFontFamily,
+                    fontWeight = FontWeight.Bold,
+                  ),
+                color = liveColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+              ) {
+                Box(
+                  modifier =
+                    Modifier.size(6.dp)
+                      .clip(CircleShape)
+                      .background(if (realtime != null) SolarEmerald else liveColor.copy(alpha = 0.6f)),
+                )
+                val timeSuffix =
+                  if (realtime != null && realtime.updatedAtMillis > 0L) {
+                    " · ${SolarFormatters.formatTimeOnly(realtime.updatedAtMillis)}"
+                  } else {
+                    ""
+                  }
+                Text(
+                  text = "${stringResource(R.string.tuya_live_badge)}$timeSuffix",
+                  style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  maxLines = 1,
+                )
+              }
+            }
+            if (realtime != null) {
+              Text(
+                text = SolarFormatters.formatVolts(realtime.voltageVolts),
+                style =
+                  MaterialTheme.typography.titleSmall.copy(
+                    fontFamily = MonoFontFamily,
+                    fontWeight = FontWeight.SemiBold,
+                  ),
+                color = MaterialTheme.colorScheme.onSurface,
+              )
+            }
+          }
+        }
+
+        if (realtime != null) {
+          Spacer(modifier = Modifier.height(10.dp))
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+          ) {
+            Surface(
+              color = MaterialTheme.colorScheme.surfaceContainer,
+              shape = MaterialTheme.shapes.small,
+              modifier = Modifier.weight(1f),
+            ) {
+              Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+                Text(
+                  text = "Fase A",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                  text = SolarFormatters.formatWatts(realtime.phaseAPowerWatts),
+                  style =
+                    MaterialTheme.typography.labelLarge.copy(
+                      fontFamily = MonoFontFamily,
+                      fontWeight = FontWeight.SemiBold,
+                    ),
+                  color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                  text = SolarFormatters.formatAmps(realtime.phaseACurrentAmps),
+                  style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+              }
+            }
+            Surface(
+              color = MaterialTheme.colorScheme.surfaceContainer,
+              shape = MaterialTheme.shapes.small,
+              modifier = Modifier.weight(1f),
+            ) {
+              Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+                Text(
+                  text = "Fase B",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                  text = SolarFormatters.formatWatts(realtime.phaseBPowerWatts),
+                  style =
+                    MaterialTheme.typography.labelLarge.copy(
+                      fontFamily = MonoFontFamily,
+                      fontWeight = FontWeight.SemiBold,
+                    ),
+                  color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                  text = SolarFormatters.formatAmps(realtime.phaseBCurrentAmps),
+                  style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+              }
+            }
+          }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+          Column(modifier = Modifier.weight(1f)) {
+            Text(
+              text = "Importado hoje",
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+              text = SolarFormatters.formatKwh(tuya.importTodayKwh),
+              style =
+                MaterialTheme.typography.titleMedium.copy(
+                  fontFamily = MonoFontFamily,
+                  fontWeight = FontWeight.Bold,
+                ),
+              color = TuyaImportOrange,
+            )
+            Text(
+              text = "Mês: ${SolarFormatters.formatKwh(tuya.importMonthKwh)}",
+              style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
+          }
+          Column(horizontalAlignment = Alignment.End, modifier = Modifier.weight(1f)) {
+            Text(
+              text = "Injetado hoje",
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+              text = SolarFormatters.formatKwh(tuya.exportTodayKwh),
+              style =
+                MaterialTheme.typography.titleMedium.copy(
+                  fontFamily = MonoFontFamily,
+                  fontWeight = FontWeight.Bold,
+                ),
+              color = TuyaExportTeal,
+            )
+            Text(
+              text = "Mês: ${SolarFormatters.formatKwh(tuya.exportMonthKwh)}",
+              style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
+          }
+        }
+
+        if (tuya.errorMessage != null) {
+          Spacer(modifier = Modifier.height(8.dp))
+          Text(
+            text = tuya.errorMessage,
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.error,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
+      }
+    }
+  }
+}
+
+private fun formatSessionsAndHours(charges: Int, hours: Double): String {
+  val sessionText = if (charges == 1) "1 recarga" else "$charges recargas"
+  return if (hours > 0.01) "$sessionText · ${SolarFormatters.formatHours(hours)}" else sessionText
 }

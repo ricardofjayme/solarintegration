@@ -9,8 +9,12 @@ import com.example.data.local.PeriodGranularity
 import com.example.data.local.SolarReadingEntity
 import com.example.data.preferences.InsightsDateRange
 import com.example.data.preferences.SolarCredentials
+import com.example.data.remote.TuyaRealtimeMetrics
+import com.example.data.repository.HistoryBackfillProgress
+import com.example.data.repository.LivoltekFetchOutcome
 import com.example.data.repository.PlantFetchOutcome
 import com.example.data.repository.SolarRepository
+import com.example.data.repository.TuyaFetchOutcome
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -34,12 +38,16 @@ class SolarViewModel(private val repository: SolarRepository) : ViewModel() {
   private val isRefreshingFlow = MutableStateFlow(false)
   private val lastHoymilesOutcome = MutableStateFlow<PlantFetchOutcome?>(null)
   private val lastHyxiOutcome = MutableStateFlow<PlantFetchOutcome?>(null)
+  private val lastLivoltekOutcome = MutableStateFlow<LivoltekFetchOutcome?>(null)
+  private val lastTuyaOutcome = MutableStateFlow<TuyaFetchOutcome?>(null)
+  private val liveTuyaRealtimeFlow = MutableStateFlow<TuyaRealtimeMetrics?>(null)
   private val selectedPeriodGranularityFlow = MutableStateFlow(PeriodGranularity.DAY)
   private val selectedMonthIsoFlow = MutableStateFlow(currentMonthIso())
   private val selectedYearIsoFlow = MutableStateFlow(currentYearIso())
   private val isSyncingHistoryFlow = MutableStateFlow(false)
   private val historySyncMessageFlow = MutableStateFlow<String?>(null)
   private val historySyncDiagnosticFlow = MutableStateFlow<String?>(null)
+  @Volatile private var isPollingTuyaRealtime = false
 
   private data class PeriodBundle(
     val granularity: PeriodGranularity,
@@ -52,6 +60,7 @@ class SolarViewModel(private val repository: SolarRepository) : ViewModel() {
     val isSyncing: Boolean,
     val syncMessage: String?,
     val syncDiagnostic: String?,
+    val backfillProgress: HistoryBackfillProgress,
   )
 
   private val selectionFlow =
@@ -66,7 +75,8 @@ class SolarViewModel(private val repository: SolarRepository) : ViewModel() {
       isSyncingHistoryFlow,
       historySyncMessageFlow,
       historySyncDiagnosticFlow,
-    ) { syncing, msg, diag -> Triple(syncing, msg, diag) }
+      repository.historyBackfillProgress,
+    ) { syncing, msg, diag, backfill -> listOf<Any?>(syncing, msg, diag, backfill) }
 
   private val periodBundleFlow: Flow<PeriodBundle> =
     combine(
@@ -84,9 +94,10 @@ class SolarViewModel(private val repository: SolarRepository) : ViewModel() {
         daily = daily,
         monthly = monthYearPair.first,
         yearly = monthYearPair.second,
-        isSyncing = syncInfo.first,
-        syncMessage = syncInfo.second,
-        syncDiagnostic = syncInfo.third,
+        isSyncing = syncInfo[0] as Boolean,
+        syncMessage = syncInfo[1] as String?,
+        syncDiagnostic = syncInfo[2] as String?,
+        backfillProgress = syncInfo[3] as HistoryBackfillProgress,
       )
     }
 
@@ -96,6 +107,9 @@ class SolarViewModel(private val repository: SolarRepository) : ViewModel() {
     val isRefreshing: Boolean,
     val hoymilesOutcome: PlantFetchOutcome?,
     val hyxiOutcome: PlantFetchOutcome?,
+    val livoltekOutcome: LivoltekFetchOutcome?,
+    val tuyaOutcome: TuyaFetchOutcome?,
+    val tuyaRealtime: TuyaRealtimeMetrics?,
     val intradayPower: IntradayPowerSeries,
     val insightsDateRange: InsightsDateRange,
   )
@@ -108,12 +122,15 @@ class SolarViewModel(private val repository: SolarRepository) : ViewModel() {
         repository.intradayPowerSeries,
         repository.insightsDateRangeFlow,
       ) { readings, credentials, intraday, insightsRange ->
-        listOf(readings, credentials, intraday, insightsRange)
+        listOf<Any?>(readings, credentials, intraday, insightsRange)
       },
       isRefreshingFlow,
       lastHoymilesOutcome,
       lastHyxiOutcome,
-    ) { base, isRefreshing, hoymilesOutcome, hyxiOutcome ->
+      combine(lastLivoltekOutcome, lastTuyaOutcome, liveTuyaRealtimeFlow) { l, t, rt ->
+        Triple(l, t, rt)
+      },
+    ) { base, isRefreshing, hoymilesOutcome, hyxiOutcome, livoltekTuyaTriple ->
       @Suppress("UNCHECKED_CAST")
       LiveBundle(
         readings = base[0] as List<SolarReadingEntity>,
@@ -121,6 +138,9 @@ class SolarViewModel(private val repository: SolarRepository) : ViewModel() {
         isRefreshing = isRefreshing,
         hoymilesOutcome = hoymilesOutcome,
         hyxiOutcome = hyxiOutcome,
+        livoltekOutcome = livoltekTuyaTriple.first,
+        tuyaOutcome = livoltekTuyaTriple.second,
+        tuyaRealtime = livoltekTuyaTriple.third,
         intradayPower = base[2] as IntradayPowerSeries,
         insightsDateRange = base[3] as InsightsDateRange,
       )
@@ -156,30 +176,43 @@ class SolarViewModel(private val repository: SolarRepository) : ViewModel() {
     if (!credentials.hasAnyConfigured) {
       lastHoymilesOutcome.value = PlantFetchOutcome.NotConfigured
       lastHyxiOutcome.value = PlantFetchOutcome.NotConfigured
+      lastLivoltekOutcome.value = LivoltekFetchOutcome.NotConfigured
+      lastTuyaOutcome.value = TuyaFetchOutcome.NotConfigured
       return
     }
 
     viewModelScope.launch {
       isRefreshingFlow.value = true
       try {
+        // Fast startup / pull-to-refresh routine: strictly real-time + Today (D) and Yesterday (D-1) across all 4 sources.
+        // Heavy historical backfill since 2022 (+ 7 days Tuya) is triggered manually via Settings -> "Carga Histórica Inicial".
         val outcome = repository.refreshAll()
         lastHoymilesOutcome.value = outcome.hoymiles
         lastHyxiOutcome.value = outcome.hyxi
+        lastLivoltekOutcome.value = outcome.livoltek
+        lastTuyaOutcome.value = outcome.tuya
+        (outcome.tuya as? TuyaFetchOutcome.Success)?.realtime?.let { liveTuyaRealtimeFlow.value = it }
+      } finally {
+        isRefreshingFlow.value = false
+      }
+    }
+  }
 
-        // Automatically backfill missed daily history from both APIs on first run, day change, or stale sync
-        if (repository.shouldAutoBackfillDailyHistory() && !isSyncingHistoryFlow.value) {
-          val includeHoymiles = outcome.hoymiles is PlantFetchOutcome.Success
-          val includeHyxi = outcome.hyxi is PlantFetchOutcome.Success
-          if (includeHoymiles || includeHyxi) {
-            repository.markAutoBackfillAttempted()
-            launchHistorySync(
-              includeHoymiles = includeHoymiles,
-              includeHyxi = includeHyxi,
-            )
+  fun refreshTuyaRealtime() {
+    if (isRefreshingFlow.value || isPollingTuyaRealtime) return
+    val credentials = repository.getCredentials()
+    if (!credentials.isTuyaConfigured) return
+
+    viewModelScope.launch {
+      isPollingTuyaRealtime = true
+      try {
+        repository.fetchTuyaRealtimeSnapshot().onSuccess { metrics ->
+          if (metrics != null) {
+            liveTuyaRealtimeFlow.value = metrics
           }
         }
       } finally {
-        isRefreshingFlow.value = false
+        isPollingTuyaRealtime = false
       }
     }
   }
@@ -275,9 +308,24 @@ class SolarViewModel(private val repository: SolarRepository) : ViewModel() {
     }
   }
 
+  fun runInitialHistoricalBackfill() {
+    if (repository.historyBackfillProgress.value.isRunning) return
+    viewModelScope.launch {
+      isSyncingHistoryFlow.value = true
+      try {
+        val outcome = repository.runInitialHistoricalBackfill()
+        historySyncMessageFlow.value = outcome.statusMessage
+        historySyncDiagnosticFlow.value = outcome.diagnosticDetails
+      } finally {
+        isSyncingHistoryFlow.value = false
+      }
+    }
+  }
+
   private suspend fun launchHistorySync(
     includeHoymiles: Boolean = true,
     includeHyxi: Boolean = true,
+    includeLivoltek: Boolean = true,
     targetMonthIso: String? = null,
     targetYearIso: String? = null,
   ) {
@@ -287,6 +335,7 @@ class SolarViewModel(private val repository: SolarRepository) : ViewModel() {
         repository.syncHistoricalPeriods(
           includeHoymiles = includeHoymiles,
           includeHyxi = includeHyxi,
+          includeLivoltek = includeLivoltek,
           targetMonthIso = targetMonthIso,
           targetYearIso = targetYearIso,
         )
@@ -298,6 +347,14 @@ class SolarViewModel(private val repository: SolarRepository) : ViewModel() {
   }
 
   fun saveCredentials(credentials: SolarCredentials) {
+    val previous = repository.getCredentials()
+    if (
+      credentials.tuyaClientId.trim() != previous.tuyaClientId ||
+        credentials.tuyaClientSecret.trim() != previous.tuyaClientSecret ||
+        credentials.tuyaDeviceId.trim() != previous.tuyaDeviceId
+    ) {
+      liveTuyaRealtimeFlow.value = null
+    }
     repository.saveCredentials(credentials)
     if (credentials.hasAnyConfigured) {
       refresh()
@@ -305,6 +362,7 @@ class SolarViewModel(private val repository: SolarRepository) : ViewModel() {
   }
 
   fun loadFromBuildConfigSecrets() {
+    liveTuyaRealtimeFlow.value = null
     val loaded = repository.loadFromBuildConfigSecrets()
     if (loaded.hasAnyConfigured) {
       refresh()
@@ -333,6 +391,8 @@ class SolarViewModel(private val repository: SolarRepository) : ViewModel() {
     val isRefreshing = live.isRefreshing
     val hoymilesOutcome = live.hoymilesOutcome
     val hyxiOutcome = live.hyxiOutcome
+    val livoltekOutcome = live.livoltekOutcome
+    val tuyaOutcome = live.tuyaOutcome
 
     val latest = readings.firstOrNull()
 
@@ -340,6 +400,10 @@ class SolarViewModel(private val repository: SolarRepository) : ViewModel() {
     val hoymilesError = hoymilesOutcome as? PlantFetchOutcome.Error
     val hyxiSuccess = hyxiOutcome as? PlantFetchOutcome.Success
     val hyxiError = hyxiOutcome as? PlantFetchOutcome.Error
+    val livoltekSuccess = livoltekOutcome as? LivoltekFetchOutcome.Success
+    val livoltekError = livoltekOutcome as? LivoltekFetchOutcome.Error
+    val tuyaSuccess = tuyaOutcome as? TuyaFetchOutcome.Success
+    val tuyaError = tuyaOutcome as? TuyaFetchOutcome.Error
 
     val hPower = hoymilesSuccess?.powerW ?: latest?.hoymilesPowerW ?: 0.0
     val hEnergy = hoymilesSuccess?.energyTodayKwh ?: latest?.hoymilesEnergyTodayKwh ?: 0.0
@@ -368,12 +432,92 @@ class SolarViewModel(private val repository: SolarRepository) : ViewModel() {
         errorMessage = hyxiError?.message,
       )
 
+    val nowDayIso = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+    val nowMonthIso = nowDayIso.take(7)
+    val cachedToday = periods.dailyHistory.firstOrNull { it.date == nowDayIso }
+    val cachedCurrentMonthDays = periods.dailyHistory.filter { it.date.startsWith("$nowMonthIso-") }
+    val cachedCurrentMonthPeriod = periods.monthly.firstOrNull { it.dateIso == nowMonthIso }
+
+    val cachedEvTodayKwh = cachedToday?.livoltekKwh ?: 0.0
+    val cachedEvTodayCharges = cachedToday?.livoltekCharges ?: 0
+    val cachedEvMonthKwh =
+      maxOf(
+        cachedCurrentMonthPeriod?.livoltekKwh ?: 0.0,
+        cachedCurrentMonthDays.sumOf { it.livoltekKwh },
+      )
+    val cachedEvMonthCharges =
+      maxOf(
+        cachedCurrentMonthPeriod?.livoltekCharges ?: 0,
+        cachedCurrentMonthDays.sumOf { it.livoltekCharges },
+      )
+
+    val livoltekSnapshot =
+      WallboxSnapshot(
+        energyTodayKwh = livoltekSuccess?.todayKwh ?: cachedEvTodayKwh,
+        chargesToday = livoltekSuccess?.todayCharges ?: cachedEvTodayCharges,
+        hoursToday = livoltekSuccess?.todayHours ?: 0.0,
+        energyMonthKwh = livoltekSuccess?.monthKwh ?: cachedEvMonthKwh,
+        chargesMonth = livoltekSuccess?.monthCharges ?: cachedEvMonthCharges,
+        hoursMonth = livoltekSuccess?.monthHours ?: 0.0,
+        isConfigured = credentials.isLivoltekConfigured,
+        isAvailable =
+          livoltekSuccess != null || cachedEvMonthKwh > 0.0 || cachedCurrentMonthPeriod?.livoltekAvailable == true,
+        errorMessage = livoltekError?.message,
+      )
+
+    val cachedTuyaImpToday = cachedToday?.tuyaImportKwh ?: 0.0
+    val cachedTuyaExpToday = cachedToday?.tuyaExportKwh ?: 0.0
+    val cachedTuyaImpMonth =
+      maxOf(
+        cachedCurrentMonthPeriod?.tuyaImportKwh ?: 0.0,
+        cachedCurrentMonthDays.sumOf { it.tuyaImportKwh },
+      )
+    val cachedTuyaExpMonth =
+      maxOf(
+        cachedCurrentMonthPeriod?.tuyaExportKwh ?: 0.0,
+        cachedCurrentMonthDays.sumOf { it.tuyaExportKwh },
+      )
+    val tuyaTodayTotals = tuyaSuccess?.dailyTotals?.get(nowDayIso)
+    val tuyaRealtime = live.tuyaRealtime ?: tuyaSuccess?.realtime
+    val tuyaSnapshot =
+      TuyaMeterSnapshot(
+        realtime = tuyaRealtime,
+        importTodayKwh = tuyaTodayTotals?.importKwh ?: cachedTuyaImpToday,
+        exportTodayKwh = tuyaTodayTotals?.exportKwh ?: cachedTuyaExpToday,
+        importMonthKwh = cachedTuyaImpMonth,
+        exportMonthKwh = cachedTuyaExpMonth,
+        isConfigured = credentials.isTuyaConfigured,
+        isAvailable =
+          tuyaRealtime != null ||
+            tuyaTodayTotals != null ||
+            cachedTuyaImpMonth > 0.0 ||
+            cachedTuyaExpMonth > 0.0 ||
+            cachedCurrentMonthPeriod?.tuyaAvailable == true,
+        errorMessage = tuyaError?.message,
+      )
+
     val totalPower = latest?.totalPowerW ?: (hPower + xPower)
     val totalEnergy = latest?.totalEnergyTodayKwh ?: (hEnergy + xEnergy)
+    val solarMonthTotalKwh =
+      maxOf(
+        cachedCurrentMonthPeriod?.totalKwh ?: 0.0,
+        cachedCurrentMonthDays.sumOf { it.totalKwh },
+      )
 
-    val errors = listOfNotNull(hoymilesError?.message, hyxiError?.message)
+    val errors =
+      listOfNotNull(
+        hoymilesError?.message,
+        hyxiError?.message,
+        livoltekError?.message,
+        tuyaError?.message,
+      )
     val diagnostics =
-      listOfNotNull(hoymilesError?.diagnosticDetails, hyxiError?.diagnosticDetails)
+      listOfNotNull(
+          hoymilesError?.diagnosticDetails,
+          hyxiError?.diagnosticDetails,
+          livoltekError?.diagnosticDetails,
+          tuyaError?.diagnosticDetails,
+        )
         .joinToString("\n\n")
         .takeIf { it.isNotBlank() }
     val syncStatus =
@@ -383,10 +527,11 @@ class SolarViewModel(private val repository: SolarRepository) : ViewModel() {
         errors.isNotEmpty() ->
           SyncStatus.PartialOrOfflineError(
             message = errors.joinToString(" · "),
-            hasCachedData = latest != null,
+            hasCachedData = latest != null || cachedEvMonthKwh > 0.0 || cachedTuyaImpMonth > 0.0,
             diagnosticDetails = diagnostics,
           )
-        latest != null -> SyncStatus.Online(latest.timestampMillis)
+        latest != null || livoltekSuccess != null || tuyaSuccess != null ->
+          SyncStatus.Online(latest?.timestampMillis ?: tuyaSuccess?.realtime?.updatedAtMillis ?: System.currentTimeMillis())
         !credentials.hasAnyConfigured -> SyncStatus.NotConfigured
         else -> SyncStatus.Idle
       }
@@ -404,6 +549,12 @@ class SolarViewModel(private val repository: SolarRepository) : ViewModel() {
             hoymilesAvailable = day.hoymilesKwh > 0.0,
             hyxiAvailable = day.hyxiKwh > 0.0,
             updatedAtMillis = day.updatedAt,
+            livoltekKwh = day.livoltekKwh,
+            livoltekCharges = day.livoltekCharges,
+            livoltekAvailable = day.livoltekKwh > 0.0 || day.livoltekCharges > 0,
+            tuyaImportKwh = day.tuyaImportKwh,
+            tuyaExportKwh = day.tuyaExportKwh,
+            tuyaAvailable = day.tuyaImportKwh > 0.0 || day.tuyaExportKwh > 0.0,
           )
         }
       } else {
@@ -419,6 +570,9 @@ class SolarViewModel(private val repository: SolarRepository) : ViewModel() {
       totalEnergyTodayKwh = totalEnergy,
       hoymiles = hoymilesSnapshot,
       hyxi = hyxiSnapshot,
+      livoltek = livoltekSnapshot,
+      tuya = tuyaSnapshot,
+      solarMonthTotalKwh = solarMonthTotalKwh,
       latestReading = latest,
       history = readings,
       intradayPower = live.intradayPower,
@@ -438,6 +592,7 @@ class SolarViewModel(private val repository: SolarRepository) : ViewModel() {
       isSyncingHistory = periods.isSyncing,
       historySyncMessage = periods.syncMessage,
       historySyncDiagnostic = periods.syncDiagnostic,
+      historyBackfillProgress = periods.backfillProgress,
       lastHistoryBackfillMillis = repository.getLastHistoryBackfillMillis(),
       isInitialBackfillCompleted = repository.isInitialBackfill2022Completed(),
       insightsDateRange = live.insightsDateRange,

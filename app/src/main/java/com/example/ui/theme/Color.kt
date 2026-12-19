@@ -17,6 +17,14 @@ val SolarEmerald = Color(0xFF10B981)
 val SolarEmeraldContainer = Color(0xFF063226)
 val SolarEmeraldContainerLight = Color(0xFFD1FAE5)
 
+val LivoltekViolet = Color(0xFF8B5CF6)
+val LivoltekVioletDark = Color(0xFF7C3AED)
+val LivoltekVioletContainer = Color(0xFF28184D)
+val LivoltekVioletContainerLight = Color(0xFFEDE9FE)
+
+val TuyaImportOrange = Color(0xFFF97316)
+val TuyaExportTeal = Color(0xFF14B8A6)
+
 val SolarCoralError = Color(0xFFF43F5E)
 val SolarCoralErrorContainer = Color(0xFF42101D)
 val SolarCoralErrorContainerLight = Color(0xFFFFE4E6)

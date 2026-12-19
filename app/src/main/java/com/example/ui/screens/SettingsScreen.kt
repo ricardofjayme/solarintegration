@@ -3,6 +3,8 @@ package com.example.ui.screens
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -23,14 +25,18 @@ import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -60,15 +66,22 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.preferences.SolarCredentials
+import com.example.data.remote.TuyaApiService
+import com.example.data.repository.HistoryBackfillProgress
+import com.example.ui.theme.LivoltekViolet
 import com.example.ui.theme.SolarEmerald
+import com.example.ui.theme.TuyaImportOrange
 import kotlinx.coroutines.launch
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
   credentials: SolarCredentials,
   hasBuildConfigSecrets: Boolean,
+  historyBackfillProgress: HistoryBackfillProgress = HistoryBackfillProgress(),
   onSaveCredentials: (SolarCredentials) -> Unit,
   onLoadSecrets: () -> Unit,
+  onStartInitialBackfill: () -> Unit = {},
   onClearHistory: () -> Unit,
   onNavigateBack: () -> Unit,
   showBackButton: Boolean,
@@ -81,8 +94,20 @@ fun SettingsScreen(
   var hoymilesPassword by remember(credentials.hoymilesPassword) { mutableStateOf(credentials.hoymilesPassword) }
   var hoymilesStationId by remember(credentials.hoymilesStationId) { mutableStateOf(credentials.hoymilesStationId) }
 
+  var livoltekUsername by remember(credentials.livoltekUsername) { mutableStateOf(credentials.livoltekUsername) }
+  var livoltekPassword by remember(credentials.livoltekPassword) { mutableStateOf(credentials.livoltekPassword) }
+
+  var tuyaBaseUrl by remember(credentials.tuyaBaseUrl) {
+    mutableStateOf(credentials.tuyaBaseUrl.ifBlank { SolarCredentials.DEFAULT_TUYA_BASE_URL })
+  }
+  var tuyaClientId by remember(credentials.tuyaClientId) { mutableStateOf(credentials.tuyaClientId) }
+  var tuyaClientSecret by remember(credentials.tuyaClientSecret) { mutableStateOf(credentials.tuyaClientSecret) }
+  var tuyaDeviceId by remember(credentials.tuyaDeviceId) { mutableStateOf(credentials.tuyaDeviceId) }
+
   var showHyxiPassword by remember { mutableStateOf(false) }
   var showHoymilesPassword by remember { mutableStateOf(false) }
+  var showLivoltekPassword by remember { mutableStateOf(false) }
+  var showTuyaSecret by remember { mutableStateOf(false) }
   var showClearDialog by remember { mutableStateOf(false) }
 
   val snackbarHostState = remember { SnackbarHostState() }
@@ -105,6 +130,12 @@ fun SettingsScreen(
         hoymilesUsername = hoymilesUsername,
         hoymilesPassword = hoymilesPassword,
         hoymilesStationId = hoymilesStationId,
+        livoltekUsername = livoltekUsername,
+        livoltekPassword = livoltekPassword,
+        tuyaBaseUrl = tuyaBaseUrl,
+        tuyaClientId = tuyaClientId,
+        tuyaClientSecret = tuyaClientSecret,
+        tuyaDeviceId = tuyaDeviceId,
       ),
     )
     if (goToDashboard) {
@@ -119,6 +150,9 @@ fun SettingsScreen(
     hoymilesUsername.isNotBlank() &&
       hoymilesPassword.isNotBlank() &&
       hoymilesStationId.trim().toLongOrNull() != null
+  val livoltekDraftReady = livoltekUsername.isNotBlank() && livoltekPassword.isNotBlank()
+  val tuyaDraftReady =
+    tuyaClientId.isNotBlank() && tuyaClientSecret.isNotBlank() && tuyaDeviceId.isNotBlank()
 
   Box(modifier = modifier.fillMaxSize().imePadding(), contentAlignment = Alignment.TopCenter) {
     Column(modifier = Modifier.widthIn(max = 640.dp).fillMaxSize()) {
@@ -373,15 +407,10 @@ fun SettingsScreen(
                 keyboardOptions =
                   KeyboardOptions(
                     keyboardType = KeyboardType.Password,
-                    imeAction = ImeAction.Done,
+                    imeAction = ImeAction.Next,
                   ),
                 keyboardActions =
-                  KeyboardActions(
-                    onDone = {
-                      keyboardController?.hide()
-                      focusManager.clearFocus()
-                    },
-                  ),
+                  KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) }),
                 trailingIcon = {
                   IconButton(
                     onClick = { showHyxiPassword = !showHyxiPassword },
@@ -397,6 +426,306 @@ fun SettingsScreen(
                 },
                 modifier = Modifier.fillMaxWidth().testTag("hyxi_password_input"),
               )
+            }
+          }
+        }
+
+        item(key = "livoltek_card") {
+          Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = MaterialTheme.shapes.large,
+            colors =
+              CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+              ),
+          ) {
+            Column(
+              modifier = Modifier.padding(18.dp),
+              verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+              ) {
+                Text(
+                  text = stringResource(R.string.section_livoltek_title),
+                  style = MaterialTheme.typography.titleLarge,
+                  color = LivoltekViolet,
+                  modifier = Modifier.weight(1f),
+                )
+                StatusBadge(
+                  text = if (livoltekDraftReady) "Pronto" else "Opcional",
+                  isReady = livoltekDraftReady,
+                )
+              }
+
+              OutlinedTextField(
+                value = livoltekUsername,
+                onValueChange = { livoltekUsername = it },
+                label = { Text(stringResource(R.string.field_livoltek_user)) },
+                singleLine = true,
+                keyboardOptions =
+                  KeyboardOptions(
+                    keyboardType = KeyboardType.Email,
+                    autoCorrectEnabled = false,
+                    imeAction = ImeAction.Next,
+                  ),
+                keyboardActions =
+                  KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) }),
+                modifier = Modifier.fillMaxWidth().testTag("livoltek_username_input"),
+              )
+
+              OutlinedTextField(
+                value = livoltekPassword,
+                onValueChange = { livoltekPassword = it },
+                label = { Text(stringResource(R.string.field_livoltek_password)) },
+                singleLine = true,
+                visualTransformation =
+                  if (showLivoltekPassword) VisualTransformation.None
+                  else PasswordVisualTransformation(),
+                keyboardOptions =
+                  KeyboardOptions(
+                    keyboardType = KeyboardType.Password,
+                    imeAction = ImeAction.Done,
+                  ),
+                keyboardActions =
+                  KeyboardActions(
+                    onDone = {
+                      keyboardController?.hide()
+                      focusManager.clearFocus()
+                    },
+                  ),
+                trailingIcon = {
+                  IconButton(
+                    onClick = { showLivoltekPassword = !showLivoltekPassword },
+                    modifier = Modifier.minimumInteractiveComponentSize(),
+                  ) {
+                    Icon(
+                      imageVector =
+                        if (showLivoltekPassword) Icons.Outlined.VisibilityOff
+                        else Icons.Outlined.Visibility,
+                      contentDescription = stringResource(R.string.cd_toggle_password),
+                    )
+                  }
+                },
+                modifier = Modifier.fillMaxWidth().testTag("livoltek_password_input"),
+              )
+            }
+          }
+        }
+
+        item(key = "tuya_card") {
+          Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = MaterialTheme.shapes.large,
+            colors =
+              CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+              ),
+          ) {
+            Column(
+              modifier = Modifier.padding(18.dp),
+              verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+              ) {
+                Text(
+                  text = stringResource(R.string.section_tuya_title),
+                  style = MaterialTheme.typography.titleLarge,
+                  color = TuyaImportOrange,
+                  modifier = Modifier.weight(1f),
+                )
+                StatusBadge(
+                  text = if (tuyaDraftReady) "Pronto" else "Opcional",
+                  isReady = tuyaDraftReady,
+                )
+              }
+
+              Text(
+                text = "Região da API Tuya Cloud",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+              FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+              ) {
+                TuyaApiService.REGIONAL_BASE_URLS.forEach { (url, label) ->
+                  FilterChip(
+                    selected = tuyaBaseUrl.equals(url, ignoreCase = true),
+                    onClick = { tuyaBaseUrl = url },
+                    label = { Text(label) },
+                    modifier = Modifier.minimumInteractiveComponentSize(),
+                  )
+                }
+              }
+
+              OutlinedTextField(
+                value = tuyaClientId,
+                onValueChange = { tuyaClientId = it },
+                label = { Text(stringResource(R.string.field_tuya_client_id)) },
+                singleLine = true,
+                keyboardOptions =
+                  KeyboardOptions(
+                    keyboardType = KeyboardType.Ascii,
+                    autoCorrectEnabled = false,
+                    imeAction = ImeAction.Next,
+                  ),
+                keyboardActions =
+                  KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) }),
+                modifier = Modifier.fillMaxWidth().testTag("tuya_client_id_input"),
+              )
+
+              OutlinedTextField(
+                value = tuyaClientSecret,
+                onValueChange = { tuyaClientSecret = it },
+                label = { Text(stringResource(R.string.field_tuya_client_secret)) },
+                singleLine = true,
+                visualTransformation =
+                  if (showTuyaSecret) VisualTransformation.None
+                  else PasswordVisualTransformation(),
+                keyboardOptions =
+                  KeyboardOptions(
+                    keyboardType = KeyboardType.Password,
+                    imeAction = ImeAction.Next,
+                  ),
+                keyboardActions =
+                  KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) }),
+                trailingIcon = {
+                  IconButton(
+                    onClick = { showTuyaSecret = !showTuyaSecret },
+                    modifier = Modifier.minimumInteractiveComponentSize(),
+                  ) {
+                    Icon(
+                      imageVector =
+                        if (showTuyaSecret) Icons.Outlined.VisibilityOff
+                        else Icons.Outlined.Visibility,
+                      contentDescription = stringResource(R.string.cd_toggle_password),
+                    )
+                  }
+                },
+                modifier = Modifier.fillMaxWidth().testTag("tuya_client_secret_input"),
+              )
+
+              OutlinedTextField(
+                value = tuyaDeviceId,
+                onValueChange = { tuyaDeviceId = it },
+                label = { Text(stringResource(R.string.field_tuya_device_id)) },
+                singleLine = true,
+                keyboardOptions =
+                  KeyboardOptions(
+                    keyboardType = KeyboardType.Ascii,
+                    autoCorrectEnabled = false,
+                    imeAction = ImeAction.Done,
+                  ),
+                keyboardActions =
+                  KeyboardActions(
+                    onDone = {
+                      keyboardController?.hide()
+                      focusManager.clearFocus()
+                    },
+                  ),
+                modifier = Modifier.fillMaxWidth().testTag("tuya_device_id_input"),
+              )
+            }
+          }
+        }
+
+        item(key = "initial_backfill_card") {
+          val anyDraftReady =
+            hyxiDraftReady || hoymilesDraftReady || livoltekDraftReady || tuyaDraftReady
+          Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = MaterialTheme.shapes.large,
+            colors =
+              CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+              ),
+          ) {
+            Column(
+              modifier = Modifier.padding(18.dp),
+              verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+              Text(
+                text = stringResource(R.string.section_backfill_title),
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+              )
+              Text(
+                text = stringResource(R.string.section_backfill_desc),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+
+              if (historyBackfillProgress.isRunning || historyBackfillProgress.progress > 0f) {
+                LinearProgressIndicator(
+                  progress = { historyBackfillProgress.progress.coerceIn(0f, 1f) },
+                  modifier = Modifier.fillMaxWidth().height(6.dp),
+                )
+                if (historyBackfillProgress.stepLabel.isNotBlank()) {
+                  Text(
+                    text =
+                      "${(historyBackfillProgress.progress * 100).toInt()}% · ${historyBackfillProgress.stepLabel}",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                  )
+                }
+              }
+
+              if (!historyBackfillProgress.resultMessage.isNullOrBlank()) {
+                Text(
+                  text = historyBackfillProgress.resultMessage,
+                  style = MaterialTheme.typography.bodySmall,
+                  color =
+                    if (historyBackfillProgress.isError) MaterialTheme.colorScheme.error
+                    else SolarEmerald,
+                )
+              }
+
+              OutlinedButton(
+                onClick = {
+                  keyboardController?.hide()
+                  focusManager.clearFocus()
+                  onSaveCredentials(
+                    SolarCredentials(
+                      hyxiBaseUrl = credentials.hyxiBaseUrl,
+                      hyxiUsername = hyxiUsername,
+                      hyxiPassword = hyxiPassword,
+                      hyxiNodeCode = credentials.hyxiNodeCode.ifBlank { SolarCredentials.DEFAULT_HYXI_NODE_CODE },
+                      hoymilesUsername = hoymilesUsername,
+                      hoymilesPassword = hoymilesPassword,
+                      hoymilesStationId = hoymilesStationId,
+                      livoltekUsername = livoltekUsername,
+                      livoltekPassword = livoltekPassword,
+                      tuyaBaseUrl = tuyaBaseUrl,
+                      tuyaClientId = tuyaClientId,
+                      tuyaClientSecret = tuyaClientSecret,
+                      tuyaDeviceId = tuyaDeviceId,
+                    ),
+                  )
+                  onStartInitialBackfill()
+                },
+                enabled = anyDraftReady && !historyBackfillProgress.isRunning,
+                modifier =
+                  Modifier.fillMaxWidth()
+                    .height(48.dp)
+                    .minimumInteractiveComponentSize()
+                    .testTag("initial_backfill_button"),
+              ) {
+                if (historyBackfillProgress.isRunning) {
+                  CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                  Spacer(modifier = Modifier.size(8.dp))
+                  Text("Baixando histórico…")
+                } else {
+                  Icon(imageVector = Icons.Rounded.CloudDownload, contentDescription = null)
+                  Spacer(modifier = Modifier.size(8.dp))
+                  Text(text = stringResource(R.string.initial_backfill_button))
+                }
+              }
             }
           }
         }

@@ -10,4 +10,11 @@ data class DailyHistoryEntity(
   val hyxiKwh: Double,
   val totalKwh: Double,
   val updatedAt: Long,
-)
+  val livoltekKwh: Double = 0.0,
+  val livoltekCharges: Int = 0,
+  val tuyaImportKwh: Double = 0.0,
+  val tuyaExportKwh: Double = 0.0,
+) {
+  val netBalanceKwh: Double
+    get() = totalKwh - livoltekKwh
+}

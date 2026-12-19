@@ -20,7 +20,16 @@ data class EnergyPeriodEntity(
   val hoymilesAvailable: Boolean,
   val hyxiAvailable: Boolean,
   val updatedAtMillis: Long,
+  val livoltekKwh: Double = 0.0,
+  val livoltekCharges: Int = 0,
+  val livoltekAvailable: Boolean = false,
+  val tuyaImportKwh: Double = 0.0,
+  val tuyaExportKwh: Double = 0.0,
+  val tuyaAvailable: Boolean = false,
 ) {
+  val netBalanceKwh: Double
+    get() = totalKwh - livoltekKwh
+
   companion object {
     fun buildKey(granularity: PeriodGranularity, dateIso: String): String =
       "${granularity.storageKey}:$dateIso"

@@ -8,6 +8,8 @@ import com.example.data.local.PeriodGranularity
 import com.example.data.local.SolarReadingDao
 import com.example.data.local.SolarReadingEntity
 import com.example.data.preferences.CachedHyxiSession
+import com.example.data.preferences.CachedLivoltekSession
+import com.example.data.preferences.CachedTuyaSession
 import com.example.data.preferences.CredentialsStore
 import com.example.data.preferences.EncryptedCredentialsStorage
 import com.example.data.preferences.InsightsDateRange
@@ -24,7 +26,6 @@ import com.example.data.remote.HoymilesProtobufParser
 import com.example.data.remote.HoymilesRealDataRequest
 import com.example.data.remote.HyxiApiService
 import com.example.data.remote.HyxiCrypto
-import com.example.data.remote.HyxiStatRequest
 import com.example.data.remote.HyxiEnBodyRequest
 import com.example.data.remote.HyxiGetPublicKeyResponse
 import com.example.data.remote.HyxiGetSaltPlainPayload
@@ -33,7 +34,15 @@ import com.example.data.remote.HyxiPlantEnergyStatisticsResponse
 import com.example.data.remote.HyxiPwdLoginPlainPayload
 import com.example.data.remote.HyxiPwdLoginResponse
 import com.example.data.remote.HyxiQueryPlantResponse
+import com.example.data.remote.HyxiStatRequest
+import com.example.data.remote.LivoltekChargingSampleRequest
+import com.example.data.remote.LivoltekChargingSampleResponse
+import com.example.data.remote.LivoltekLoginRequest
+import com.example.data.remote.LivoltekParsedSample
 import com.example.data.remote.NetworkClients
+import com.example.data.remote.TuyaDailyTotals
+import com.example.data.remote.TuyaDataUtils
+import com.example.data.remote.TuyaRealtimeMetrics
 import com.example.ui.IntradayPowerPoint
 import com.example.ui.IntradayPowerSeries
 import java.text.SimpleDateFormat
@@ -74,9 +83,53 @@ sealed interface PlantFetchOutcome {
   data object NotConfigured : PlantFetchOutcome
 }
 
+sealed interface LivoltekFetchOutcome {
+  data class Success(
+    val todayKwh: Double,
+    val todayCharges: Int,
+    val todayHours: Double,
+    val monthKwh: Double,
+    val monthCharges: Int,
+    val monthHours: Double,
+    val dailySamples: List<LivoltekParsedSample>,
+    val ownerId: Long,
+  ) : LivoltekFetchOutcome
+
+  data class Error(
+    val message: String,
+    val diagnosticDetails: String? = null,
+  ) : LivoltekFetchOutcome
+
+  data object NotConfigured : LivoltekFetchOutcome
+}
+
+sealed interface TuyaFetchOutcome {
+  data class Success(
+    val realtime: TuyaRealtimeMetrics?,
+    val dailyTotals: Map<String, TuyaDailyTotals>,
+  ) : TuyaFetchOutcome
+
+  data class Error(
+    val message: String,
+    val diagnosticDetails: String? = null,
+  ) : TuyaFetchOutcome
+
+  data object NotConfigured : TuyaFetchOutcome
+}
+
+data class HistoryBackfillProgress(
+  val isRunning: Boolean = false,
+  val progress: Float = 0f,
+  val stepLabel: String = "",
+  val resultMessage: String? = null,
+  val isError: Boolean = false,
+)
+
 data class RefreshOutcome(
   val hoymiles: PlantFetchOutcome,
   val hyxi: PlantFetchOutcome,
+  val livoltek: LivoltekFetchOutcome = LivoltekFetchOutcome.NotConfigured,
+  val tuya: TuyaFetchOutcome = TuyaFetchOutcome.NotConfigured,
   val savedReading: SolarReadingEntity?,
 )
 
@@ -85,6 +138,8 @@ data class HistorySyncOutcome(
   val hyxiPointsSynced: Int,
   val statusMessage: String,
   val diagnosticDetails: String? = null,
+  val livoltekPointsSynced: Int = 0,
+  val tuyaDaysSynced: Int = 0,
 )
 
 class SolarRepository(
@@ -96,7 +151,13 @@ class SolarRepository(
 ) {
   private val hoymilesMutex = Mutex()
   private val hyxiMutex = Mutex()
+  private val livoltekMutex = Mutex()
+  private val tuyaMutex = Mutex()
   private val periodSyncMutex = Mutex()
+
+  private val _historyBackfillProgress = MutableStateFlow(HistoryBackfillProgress())
+  val historyBackfillProgress: StateFlow<HistoryBackfillProgress> =
+    _historyBackfillProgress.asStateFlow()
 
   @Volatile private var cachedHoymilesToken: String? = null
   @Volatile private var cachedHoymilesUser: String? = null
@@ -134,12 +195,16 @@ class SolarRepository(
     cachedHoymilesToken = null
     cachedHoymilesUser = loaded.hoymilesUsername
     credentialsStore.clearCachedHyxiToken()
+    credentialsStore.clearCachedLivoltekSession()
+    credentialsStore.clearCachedTuyaSession()
     if (loaded.hyxiUsername.trim() != previous.hyxiUsername) {
       credentialsStore.setHyxiCooldownUntilMillis(0L)
     }
     if (
       loaded.hoymilesStationId.trim() != previous.hoymilesStationId ||
-        loaded.hyxiUsername.trim() != previous.hyxiUsername
+        loaded.hyxiUsername.trim() != previous.hyxiUsername ||
+        loaded.livoltekUsername.trim() != previous.livoltekUsername ||
+        loaded.tuyaDeviceId.trim() != previous.tuyaDeviceId
     ) {
       credentialsStore.setInitialBackfill2022Completed(false)
       credentialsStore.setLastHistoryBackfillMillis(0L)
@@ -148,6 +213,10 @@ class SolarRepository(
       username = loaded.hyxiUsername,
       nodeCode = loaded.hyxiNodeCode,
       baseUrl = loaded.hyxiBaseUrl,
+    )
+    networkClients.tuyaAuthContext.updateCredentials(
+      clientId = loaded.tuyaClientId,
+      clientSecret = loaded.tuyaClientSecret,
     )
     return loaded
   }
@@ -163,7 +232,8 @@ class SolarRepository(
     }
     if (
       credentials.hoymilesStationId.trim() != previous.hoymilesStationId ||
-        credentials.hyxiUsername.trim() != previous.hyxiUsername
+        credentials.hyxiUsername.trim() != previous.hyxiUsername ||
+        credentials.livoltekUsername.trim() != previous.livoltekUsername
     ) {
       credentialsStore.setInitialBackfill2022Completed(false)
       credentialsStore.setLastHistoryBackfillMillis(0L)
@@ -176,10 +246,28 @@ class SolarRepository(
     ) {
       credentialsStore.clearCachedHyxiToken()
     }
+    if (
+      credentials.livoltekUsername.trim() != previous.livoltekUsername ||
+        credentials.livoltekPassword != previous.livoltekPassword
+    ) {
+      credentialsStore.clearCachedLivoltekSession()
+    }
+    if (
+      credentials.tuyaClientId.trim() != previous.tuyaClientId ||
+        credentials.tuyaClientSecret.trim() != previous.tuyaClientSecret ||
+        EncryptedCredentialsStorage.normalizeTuyaBaseUrl(credentials.tuyaBaseUrl) !=
+          previous.tuyaBaseUrl
+    ) {
+      credentialsStore.clearCachedTuyaSession()
+    }
     networkClients.hyxiAuthContext.updateCredentials(
       username = credentials.hyxiUsername,
       nodeCode = credentials.hyxiNodeCode,
       baseUrl = credentials.hyxiBaseUrl,
+    )
+    networkClients.tuyaAuthContext.updateCredentials(
+      clientId = credentials.tuyaClientId,
+      clientSecret = credentials.tuyaClientSecret,
     )
     credentialsStore.saveCredentials(credentials)
   }
@@ -221,12 +309,27 @@ class SolarRepository(
 
   suspend fun refreshAll(): RefreshOutcome = coroutineScope {
     val credentials = credentialsStore.getCredentials()
+    val nowMillis = System.currentTimeMillis()
+    val (yesterdayIso, todayIso) = incrementalDayPair(nowMillis)
+    val quickPlan =
+      HistorySyncPlan.IncrementalTodayAndYesterday(
+        yesterdayIso = yesterdayIso,
+        todayIso = todayIso,
+      )
 
     val hoymilesDeferred = async {
       if (!credentials.isHoymilesConfigured) {
         PlantFetchOutcome.NotConfigured
       } else {
         fetchHoymiles(credentials)
+      }
+    }
+
+    val hoymilesQuickDaysDeferred = async {
+      if (!credentials.isHoymilesConfigured) {
+        emptyMap()
+      } else {
+        fetchHoymilesQuickDays(credentials = credentials, yesterdayIso = yesterdayIso, todayIso = todayIso)
       }
     }
 
@@ -238,15 +341,47 @@ class SolarRepository(
       }
     }
 
+    val livoltekDeferred = async {
+      if (!credentials.isLivoltekConfigured) {
+        LivoltekFetchOutcome.NotConfigured
+      } else {
+        fetchLivoltekCurrentMonth(credentials = credentials, yesterdayIso = yesterdayIso)
+      }
+    }
+
+    val tuyaDeferred = async {
+      if (!credentials.isTuyaConfigured) {
+        TuyaFetchOutcome.NotConfigured
+      } else {
+        fetchTuyaRealtimeAndRecentDays(credentials = credentials, daysCount = 2, nowMillis = nowMillis)
+      }
+    }
+
     val hoymilesResult = hoymilesDeferred.await()
     val hyxiResult = hyxiDeferred.await()
+    val livoltekResult = livoltekDeferred.await()
+    val tuyaResult = tuyaDeferred.await()
+    val hoymilesQuickDays = hoymilesQuickDaysDeferred.await()
 
     val hoymilesOk = hoymilesResult as? PlantFetchOutcome.Success
     val hyxiOk = hyxiResult as? PlantFetchOutcome.Success
+    val livoltekOk = livoltekResult as? LivoltekFetchOutcome.Success
+    val tuyaOk = tuyaResult as? TuyaFetchOutcome.Success
+
+    val hyxiQuickDays =
+      if (hyxiOk != null && credentials.isHyxiConfigured) {
+        fetchHyxiQuickDays(
+          credentials = credentials,
+          plantId = hyxiOk.plantId,
+          yesterdayIso = yesterdayIso,
+          todayIso = todayIso,
+        )
+      } else {
+        emptyMap()
+      }
 
     val savedReading =
       if (hoymilesOk != null || hyxiOk != null) {
-        val nowMillis = System.currentTimeMillis()
         val hPower = hoymilesOk?.powerW ?: 0.0
         val hEnergy = hoymilesOk?.energyTodayKwh ?: 0.0
         val xPower = hyxiOk?.powerW ?: 0.0
@@ -265,7 +400,17 @@ class SolarRepository(
             hyxiSuccess = hyxiOk != null,
           )
         readingDao.insertReading(entity)
-        upsertIncrementalPeriods(hoymilesOk = hoymilesOk, hyxiOk = hyxiOk, nowMillis = nowMillis)
+        upsertIncrementalPeriods(
+          hoymilesOk = hoymilesOk,
+          hyxiOk = hyxiOk,
+          livoltekOk = livoltekOk,
+          tuyaOk = tuyaOk,
+          hoymilesQuickDays = hoymilesQuickDays,
+          hyxiQuickDays = hyxiQuickDays,
+          yesterdayIso = quickPlan.yesterdayIso,
+          todayIso = quickPlan.todayIso,
+          nowMillis = nowMillis,
+        )
         refreshIntradayPowerSeries(
           credentials = credentials,
           fetchHoymiles = hoymilesOk != null,
@@ -274,12 +419,27 @@ class SolarRepository(
         )
         entity
       } else {
+        if (livoltekOk != null || tuyaOk != null) {
+          upsertIncrementalPeriods(
+            hoymilesOk = null,
+            hyxiOk = null,
+            livoltekOk = livoltekOk,
+            tuyaOk = tuyaOk,
+            hoymilesQuickDays = hoymilesQuickDays,
+            hyxiQuickDays = hyxiQuickDays,
+            yesterdayIso = quickPlan.yesterdayIso,
+            todayIso = quickPlan.todayIso,
+            nowMillis = nowMillis,
+          )
+        }
         null
       }
 
     RefreshOutcome(
       hoymiles = hoymilesResult,
       hyxi = hyxiResult,
+      livoltek = livoltekResult,
+      tuya = tuyaResult,
       savedReading = savedReading,
     )
   }
@@ -391,6 +551,13 @@ class SolarRepository(
     val succeeded: Boolean = false,
   )
 
+  private data class LivoltekHistoryResult(
+    val dailySamples: Map<String, LivoltekParsedSample> = emptyMap(),
+    val monthlySamples: Map<String, LivoltekParsedSample> = emptyMap(),
+    val diagnostic: String = "",
+    val succeeded: Boolean = false,
+  )
+
   private sealed interface HistorySyncPlan {
     data class FullBackfillFromYear(val startYear: Int) : HistorySyncPlan
 
@@ -406,20 +573,22 @@ class SolarRepository(
   }
 
   /**
-   * Synchronizes historical generation data across Hoymiles and HYXI in parallel and merges into Room:
-   * - On initial run (or when flag is false / forceFullBackfill=true): pulls all years and active months from 2022 to today.
-   * - After initial backfill is flagged complete: pulls only today and today-1 (dia e dia-1) plus current month/year totals.
+   * Synchronizes historical generation data across Hoymiles, HYXI, Livoltek Wallbox, and Tuya in parallel and merges into Room:
+   * - On initial run (or when flag is false / forceFullBackfill=true): pulls all years and active months from 2022 to today (and last 7 days for Tuya).
+   * - After initial backfill is flagged complete: pulls only today and today-1 (D e D-1) plus current month/year totals.
    */
   suspend fun syncHistoricalPeriods(
     includeHoymiles: Boolean = true,
     includeHyxi: Boolean = true,
+    includeLivoltek: Boolean = true,
+    includeTuya: Boolean = true,
     targetMonthIso: String? = null,
     targetYearIso: String? = null,
     forceFullBackfill: Boolean = false,
   ): HistorySyncOutcome = coroutineScope {
     val credentials = credentialsStore.getCredentials()
     if (!credentials.hasAnyConfigured) {
-      return@coroutineScope HistorySyncOutcome(0, 0, "Configure ao menos uma usina para puxar histórico.")
+      return@coroutineScope HistorySyncOutcome(0, 0, "Configure ao menos uma integração para puxar histórico.")
     }
 
     val now = System.currentTimeMillis()
@@ -440,6 +609,8 @@ class SolarRepository(
 
     val runHoymiles = includeHoymiles && credentials.isHoymilesConfigured
     val runHyxi = includeHyxi && credentials.isHyxiConfigured
+    val runLivoltek = includeLivoltek && credentials.isLivoltekConfigured
+    val runTuya = includeTuya && credentials.isTuyaConfigured
 
     val hoymilesHistoryDeferred = async {
       if (runHoymiles) {
@@ -455,67 +626,63 @@ class SolarRepository(
         SourceSeriesResult(succeeded = true)
       }
     }
+    val livoltekHistoryDeferred = async {
+      if (runLivoltek) {
+        fetchLivoltekHistoricalSeries(credentials = credentials, plan = plan)
+      } else {
+        LivoltekHistoryResult(succeeded = true)
+      }
+    }
+    val tuyaDaysCount =
+      if (plan is HistorySyncPlan.FullBackfillFromYear) TUYA_BACKFILL_DAYS else 2
+    val tuyaHistoryDeferred = async {
+      if (runTuya) {
+        fetchTuyaRealtimeAndRecentDays(
+          credentials = credentials,
+          daysCount = tuyaDaysCount,
+          nowMillis = now,
+        )
+      } else {
+        TuyaFetchOutcome.NotConfigured
+      }
+    }
 
     val hoymilesResult = hoymilesHistoryDeferred.await()
     val hyxiResult = hyxiHistoryDeferred.await()
+    val livoltekResult = livoltekHistoryDeferred.await()
+    val tuyaResult = tuyaHistoryDeferred.await()
+    val tuyaOk = tuyaResult as? TuyaFetchOutcome.Success
+    val tuyaDailyMap = tuyaOk?.dailyTotals.orEmpty()
+    val tuyaDiagnostic = (tuyaResult as? TuyaFetchOutcome.Error)?.diagnosticDetails.orEmpty()
+
     val hoymilesSeries = hoymilesResult.series
     val hyxiSeries = hyxiResult.series
 
     var hCount = 0
     var xCount = 0
+    val lCount = livoltekResult.dailySamples.size + livoltekResult.monthlySamples.size
+    val tCount = tuyaDailyMap.size
 
-    periodSyncMutex.withLock {
-      val hoymilesDayMap = hoymilesSeries[PeriodGranularity.DAY].orEmpty()
-      val hyxiDayMap = hyxiSeries[PeriodGranularity.DAY].orEmpty()
-      val existingDailyMap = dailyHistoryDao.getAll().associateBy { it.date }
-      val allDailyDates = (hoymilesDayMap.keys + hyxiDayMap.keys).toSortedSet()
-      if (allDailyDates.isNotEmpty()) {
-        val dailyEntities =
-          allDailyDates.map { dateIso ->
-            val existing = existingDailyMap[dateIso]
-            val finalH = hoymilesDayMap[dateIso] ?: existing?.hoymilesKwh ?: 0.0
-            val finalX = hyxiDayMap[dateIso] ?: existing?.hyxiKwh ?: 0.0
-            DailyHistoryEntity(
-              date = dateIso,
-              hoymilesKwh = finalH,
-              hyxiKwh = finalX,
-              totalKwh = finalH + finalX,
-              updatedAt = now,
-            )
-          }
-        dailyHistoryDao.upsertAll(dailyEntities)
-      }
-
-      for (granularity in PeriodGranularity.entries) {
-        val hMap = hoymilesSeries[granularity].orEmpty()
-        val xMap = hyxiSeries[granularity].orEmpty()
-        hCount += hMap.size
-        xCount += xMap.size
-
-        val allDates = (hMap.keys + xMap.keys).toSortedSet()
-        for (dateIso in allDates) {
-          val hVal = hMap[dateIso]
-          val xVal = xMap[dateIso]
-          mergeAndUpsertPeriod(
-            granularity = granularity,
-            dateIso = dateIso,
-            hoymilesKwh = hVal,
-            hyxiKwh = xVal,
-            nowMillis = now,
-          )
-        }
-      }
-
-      // Roll up local daily -> monthly and monthly -> yearly for any period missing cloud summary
-      rollupLocalPeriods(now)
+    persistHistoricalResults(
+      hoymilesSeries = hoymilesSeries,
+      hyxiSeries = hyxiSeries,
+      livoltekResult = livoltekResult,
+      tuyaDailyMap = tuyaDailyMap,
+      nowMillis = now,
+    )
+    for (granularity in PeriodGranularity.entries) {
+      hCount += hoymilesSeries[granularity]?.size ?: 0
+      xCount += hyxiSeries[granularity]?.size ?: 0
     }
 
     credentialsStore.setLastHistoryBackfillMillis(now)
 
     val allConfiguredSucceeded =
-      (runHoymiles || runHyxi) &&
+      (runHoymiles || runHyxi || runLivoltek || runTuya) &&
         (!runHoymiles || hoymilesResult.succeeded) &&
-        (!runHyxi || hyxiResult.succeeded)
+        (!runHyxi || hyxiResult.succeeded) &&
+        (!runLivoltek || livoltekResult.succeeded) &&
+        (!runTuya || tuyaResult is TuyaFetchOutcome.Success)
 
     if (plan is HistorySyncPlan.FullBackfillFromYear && allConfiguredSucceeded) {
       credentialsStore.setInitialBackfill2022Completed(true)
@@ -525,32 +692,40 @@ class SolarRepository(
     val xDaysCount = hyxiSeries[PeriodGranularity.DAY]?.size ?: 0
     val hMonthsCount = hoymilesSeries[PeriodGranularity.MONTH]?.size ?: 0
     val xMonthsCount = hyxiSeries[PeriodGranularity.MONTH]?.size ?: 0
+    val lDaysCount = livoltekResult.dailySamples.size
+    val lMonthsCount = livoltekResult.monthlySamples.size
+    val livoltekSuffix =
+      if (runLivoltek) " · Livoltek ($lDaysCount dias, $lMonthsCount meses)" else ""
+    val tuyaSuffix =
+      if (runTuya) " · Tuya ($tCount dias)" else ""
     val message =
       when (plan) {
         is HistorySyncPlan.FullBackfillFromYear ->
-          if (hDaysCount > 0 || xDaysCount > 0 || hMonthsCount > 0 || xMonthsCount > 0) {
-            "Carga inicial (desde ${plan.startYear}): Hoymiles ($hDaysCount dias, $hMonthsCount meses) · HYXI ($xDaysCount dias, $xMonthsCount meses)"
+          if (hDaysCount > 0 || xDaysCount > 0 || hMonthsCount > 0 || xMonthsCount > 0 || lCount > 0 || tCount > 0) {
+            "Carga inicial (desde ${plan.startYear}): Hoymiles ($hDaysCount dias, $hMonthsCount meses) · HYXI ($xDaysCount dias, $xMonthsCount meses)$livoltekSuffix$tuyaSuffix"
           } else {
             "Sem séries retornadas na carga inicial."
           }
         is HistorySyncPlan.IncrementalTodayAndYesterday -> {
           val yLabel = "${plan.yesterdayIso.takeLast(2)}/${plan.yesterdayIso.substring(5, 7)}"
           val tLabel = "${plan.todayIso.takeLast(2)}/${plan.todayIso.substring(5, 7)}"
-          if (hDaysCount > 0 || xDaysCount > 0 || hMonthsCount > 0 || xMonthsCount > 0) {
-            "Atualização ($yLabel e $tLabel): Hoymiles ($hDaysCount dias) · HYXI ($xDaysCount dias)"
+          if (hDaysCount > 0 || xDaysCount > 0 || hMonthsCount > 0 || xMonthsCount > 0 || lCount > 0 || tCount > 0) {
+            "Atualização ($yLabel e $tLabel): Hoymiles ($hDaysCount dias) · HYXI ($xDaysCount dias)" +
+              (if (runLivoltek) " · Livoltek ($lDaysCount dias)" else "") +
+              (if (runTuya) " · Tuya ($tCount dias)" else "")
           } else {
             "Sem novos dados para $yLabel e $tLabel."
           }
         }
         is HistorySyncPlan.SpecificPeriod ->
-          if (hDaysCount > 0 || xDaysCount > 0 || hMonthsCount > 0 || xMonthsCount > 0) {
-            "Histórico: Hoymiles ($hDaysCount dias, $hMonthsCount meses) · HYXI ($xDaysCount dias, $xMonthsCount meses)"
+          if (hDaysCount > 0 || xDaysCount > 0 || hMonthsCount > 0 || xMonthsCount > 0 || lCount > 0 || tCount > 0) {
+            "Histórico: Hoymiles ($hDaysCount dias, $hMonthsCount meses) · HYXI ($xDaysCount dias, $xMonthsCount meses)$livoltekSuffix$tuyaSuffix"
           } else {
             "Sem séries retornadas pelas APIs."
           }
       }
     val combinedDiagnostic =
-      listOf(hoymilesResult.diagnostic, hyxiResult.diagnostic)
+      listOf(hoymilesResult.diagnostic, hyxiResult.diagnostic, livoltekResult.diagnostic, tuyaDiagnostic)
         .filter { it.isNotBlank() }
         .joinToString("\n\n")
         .takeIf { it.isNotBlank() }
@@ -560,83 +735,432 @@ class SolarRepository(
       hyxiPointsSynced = xCount,
       statusMessage = message,
       diagnosticDetails = combinedDiagnostic,
+      livoltekPointsSynced = lCount,
+      tuyaDaysSynced = tCount,
     )
+  }
+
+  /**
+   * Explicit sequential backfill triggered from Settings screen with real-time progress bar updates:
+   * - Hoymiles: monthly & daily since Jan 2022
+   * - HYXI: monthly & daily since Jan 2022
+   * - Livoltek: monthly & daily since Jan 2022
+   * - Tuya: last 7 days (D-6..D) via report-logs start/end windows
+   */
+  suspend fun runInitialHistoricalBackfill(): HistorySyncOutcome {
+    val credentials = credentialsStore.getCredentials()
+    if (!credentials.hasAnyConfigured) {
+      _historyBackfillProgress.value =
+        HistoryBackfillProgress(
+          isRunning = false,
+          progress = 0f,
+          stepLabel = "",
+          resultMessage = "Configure ao menos uma integração antes de iniciar a carga histórica.",
+          isError = true,
+        )
+      return HistorySyncOutcome(0, 0, "Nenhuma integração configurada.")
+    }
+
+    val now = System.currentTimeMillis()
+    val plan = HistorySyncPlan.FullBackfillFromYear(INITIAL_BACKFILL_START_YEAR)
+    var hoymilesResult = SourceSeriesResult(succeeded = true)
+    var hyxiResult = SourceSeriesResult(succeeded = true)
+    var livoltekResult = LivoltekHistoryResult(succeeded = true)
+    var tuyaDailyMap: Map<String, TuyaDailyTotals> = emptyMap()
+    var tuyaSucceeded = true
+    var tuyaErrorMsg: String? = null
+
+    try {
+      // 1. Hoymiles (2022 -> today)
+      if (credentials.isHoymilesConfigured) {
+        _historyBackfillProgress.value =
+          HistoryBackfillProgress(
+            isRunning = true,
+            progress = 0.08f,
+            stepLabel = "Baixando histórico Hoymiles (2022 até hoje)…",
+          )
+        hoymilesResult = fetchHoymilesHistoricalSeries(credentials = credentials, plan = plan)
+      }
+      _historyBackfillProgress.value =
+        HistoryBackfillProgress(
+          isRunning = true,
+          progress = 0.35f,
+          stepLabel = "Hoymiles concluído. Preparando HYXI…",
+        )
+
+      // 2. HYXI (2022 -> today)
+      if (credentials.isHyxiConfigured) {
+        _historyBackfillProgress.value =
+          HistoryBackfillProgress(
+            isRunning = true,
+            progress = 0.40f,
+            stepLabel = "Baixando histórico HYXI (2022 até hoje)…",
+          )
+        hyxiResult = fetchHyxiHistoricalSeries(credentials = credentials, plan = plan)
+      }
+      _historyBackfillProgress.value =
+        HistoryBackfillProgress(
+          isRunning = true,
+          progress = 0.65f,
+          stepLabel = "HYXI concluído. Preparando Livoltek…",
+        )
+
+      // 3. Livoltek (2022 -> today)
+      if (credentials.isLivoltekConfigured) {
+        _historyBackfillProgress.value =
+          HistoryBackfillProgress(
+            isRunning = true,
+            progress = 0.70f,
+            stepLabel = "Baixando histórico Wallbox Livoltek (2022 até hoje)…",
+          )
+        livoltekResult = fetchLivoltekHistoricalSeries(credentials = credentials, plan = plan)
+      }
+      _historyBackfillProgress.value =
+        HistoryBackfillProgress(
+          isRunning = true,
+          progress = 0.85f,
+          stepLabel = "Livoltek concluído. Calculando últimos 7 dias Tuya…",
+        )
+
+      // 4. Tuya (last 7 days via report-logs)
+      if (credentials.isTuyaConfigured) {
+        val tuyaOutcome =
+          fetchTuyaRealtimeAndRecentDays(
+            credentials = credentials,
+            daysCount = TUYA_BACKFILL_DAYS,
+            nowMillis = now,
+            includeRealtime = true,
+          )
+        when (tuyaOutcome) {
+          is TuyaFetchOutcome.Success -> {
+            tuyaDailyMap = tuyaOutcome.dailyTotals
+            tuyaSucceeded = true
+          }
+          is TuyaFetchOutcome.Error -> {
+            tuyaSucceeded = false
+            tuyaErrorMsg = tuyaOutcome.message
+          }
+          TuyaFetchOutcome.NotConfigured -> Unit
+        }
+      }
+
+      // 5. Consolidate Room database
+      _historyBackfillProgress.value =
+        HistoryBackfillProgress(
+          isRunning = true,
+          progress = 0.94f,
+          stepLabel = "Consolidando totais diários, mensais e anuais no banco local…",
+        )
+      persistHistoricalResults(
+        hoymilesSeries = hoymilesResult.series,
+        hyxiSeries = hyxiResult.series,
+        livoltekResult = livoltekResult,
+        tuyaDailyMap = tuyaDailyMap,
+        nowMillis = now,
+      )
+      credentialsStore.setLastHistoryBackfillMillis(now)
+
+      val allOk =
+        (!credentials.isHoymilesConfigured || hoymilesResult.succeeded) &&
+          (!credentials.isHyxiConfigured || hyxiResult.succeeded) &&
+          (!credentials.isLivoltekConfigured || livoltekResult.succeeded) &&
+          (!credentials.isTuyaConfigured || tuyaSucceeded)
+      if (allOk) {
+        credentialsStore.setInitialBackfill2022Completed(true)
+      }
+
+      val hDays = hoymilesResult.series[PeriodGranularity.DAY]?.size ?: 0
+      val xDays = hyxiResult.series[PeriodGranularity.DAY]?.size ?: 0
+      val lDays = livoltekResult.dailySamples.size
+      val tDays = tuyaDailyMap.size
+      val summaryParts = buildList {
+        if (credentials.isHoymilesConfigured) add("Hoymiles: $hDays dias")
+        if (credentials.isHyxiConfigured) add("HYXI: $xDays dias")
+        if (credentials.isLivoltekConfigured) add("Livoltek: $lDays dias")
+        if (credentials.isTuyaConfigured) {
+          add(if (tuyaSucceeded) "Tuya: $tDays dias" else "Tuya: erro (${tuyaErrorMsg ?: "falha"})")
+        }
+      }
+      val msg =
+        if (allOk) {
+          "Carga histórica concluída! ${summaryParts.joinToString(" · ")}"
+        } else {
+          "Carga parcial concluída. ${summaryParts.joinToString(" · ")}"
+        }
+
+      _historyBackfillProgress.value =
+        HistoryBackfillProgress(
+          isRunning = false,
+          progress = 1f,
+          stepLabel = "Concluído",
+          resultMessage = msg,
+          isError = !allOk,
+        )
+
+      return HistorySyncOutcome(
+        hoymilesPointsSynced = hDays,
+        hyxiPointsSynced = xDays,
+        statusMessage = msg,
+        livoltekPointsSynced = lDays,
+        tuyaDaysSynced = tDays,
+      )
+    } catch (ce: CancellationException) {
+      _historyBackfillProgress.value = HistoryBackfillProgress()
+      throw ce
+    } catch (e: Exception) {
+      val msg = "Falha na carga histórica: ${e.message ?: e::class.java.simpleName}"
+      _historyBackfillProgress.value =
+        HistoryBackfillProgress(
+          isRunning = false,
+          progress = 0f,
+          stepLabel = "",
+          resultMessage = msg,
+          isError = true,
+        )
+      return HistorySyncOutcome(0, 0, msg)
+    }
+  }
+
+  private suspend fun persistHistoricalResults(
+    hoymilesSeries: Map<PeriodGranularity, Map<String, Double>>,
+    hyxiSeries: Map<PeriodGranularity, Map<String, Double>>,
+    livoltekResult: LivoltekHistoryResult,
+    tuyaDailyMap: Map<String, TuyaDailyTotals>,
+    nowMillis: Long,
+  ) {
+    val todayIsoForFilter = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(nowMillis))
+    periodSyncMutex.withLock {
+      val hoymilesDayMap = hoymilesSeries[PeriodGranularity.DAY].orEmpty().filterKeys { it <= todayIsoForFilter }
+      val hyxiDayMap = hyxiSeries[PeriodGranularity.DAY].orEmpty().filterKeys { it <= todayIsoForFilter }
+      val livoltekDayMap = livoltekResult.dailySamples.filterKeys { it <= todayIsoForFilter }
+      val filteredTuyaDayMap = tuyaDailyMap.filterKeys { it <= todayIsoForFilter }
+      val existingDailyMap = dailyHistoryDao.getAll().associateBy { it.date }
+      val allDailyDates =
+        (hoymilesDayMap.keys + hyxiDayMap.keys + livoltekDayMap.keys + filteredTuyaDayMap.keys)
+          .toSortedSet()
+      if (allDailyDates.isNotEmpty()) {
+        val dailyEntities =
+          allDailyDates.map { dateIso ->
+            val existing = existingDailyMap[dateIso]
+            val finalH = hoymilesDayMap[dateIso] ?: existing?.hoymilesKwh ?: 0.0
+            val finalX = hyxiDayMap[dateIso] ?: existing?.hyxiKwh ?: 0.0
+            val lSample = livoltekDayMap[dateIso]
+            val finalL = lSample?.chargeEnergyKwh ?: existing?.livoltekKwh ?: 0.0
+            val finalLCharges = lSample?.chargeNum ?: existing?.livoltekCharges ?: 0
+            val tSample = filteredTuyaDayMap[dateIso]
+            val finalTImp = tSample?.importKwh ?: existing?.tuyaImportKwh ?: 0.0
+            val finalTExp = tSample?.exportKwh ?: existing?.tuyaExportKwh ?: 0.0
+            DailyHistoryEntity(
+              date = dateIso,
+              hoymilesKwh = finalH,
+              hyxiKwh = finalX,
+              totalKwh = finalH + finalX,
+              updatedAt = nowMillis,
+              livoltekKwh = finalL,
+              livoltekCharges = finalLCharges,
+              tuyaImportKwh = finalTImp,
+              tuyaExportKwh = finalTExp,
+            )
+          }
+        dailyHistoryDao.upsertAll(dailyEntities)
+      }
+
+      for (granularity in PeriodGranularity.entries) {
+        val hMap = hoymilesSeries[granularity].orEmpty()
+        val xMap = hyxiSeries[granularity].orEmpty()
+        val lMap =
+          when (granularity) {
+            PeriodGranularity.DAY -> livoltekResult.dailySamples
+            PeriodGranularity.MONTH -> livoltekResult.monthlySamples
+            PeriodGranularity.YEAR -> emptyMap()
+          }
+        val tMap =
+          if (granularity == PeriodGranularity.DAY) filteredTuyaDayMap else emptyMap()
+
+        val allDates =
+          (hMap.keys + xMap.keys + lMap.keys + tMap.keys)
+            .filter { granularity != PeriodGranularity.DAY || it <= todayIsoForFilter }
+            .toSortedSet()
+        for (dateIso in allDates) {
+          val hVal = hMap[dateIso]
+          val xVal = xMap[dateIso]
+          val lSample = lMap[dateIso]
+          val tSample = tMap[dateIso]
+          mergeAndUpsertPeriod(
+            granularity = granularity,
+            dateIso = dateIso,
+            hoymilesKwh = hVal,
+            hyxiKwh = xVal,
+            livoltekKwh = lSample?.chargeEnergyKwh,
+            livoltekCharges = lSample?.chargeNum,
+            tuyaImportKwh = tSample?.importKwh,
+            tuyaExportKwh = tSample?.exportKwh,
+            nowMillis = nowMillis,
+          )
+        }
+      }
+
+      // Roll up local daily -> monthly and monthly -> yearly (including Tuya monthly/yearly sums)
+      rollupLocalPeriods(nowMillis)
+    }
   }
 
   private suspend fun upsertIncrementalPeriods(
     hoymilesOk: PlantFetchOutcome.Success?,
     hyxiOk: PlantFetchOutcome.Success?,
+    livoltekOk: LivoltekFetchOutcome.Success? = null,
+    tuyaOk: TuyaFetchOutcome.Success? = null,
+    hoymilesQuickDays: Map<String, Double> = emptyMap(),
+    hyxiQuickDays: Map<String, Double> = emptyMap(),
+    yesterdayIso: String,
+    todayIso: String,
     nowMillis: Long,
   ) {
     periodSyncMutex.withLock {
       val nowDate = Date(nowMillis)
-      val dayIso = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(nowDate)
-      val monthIso = SimpleDateFormat("yyyy-MM", Locale.US).format(nowDate)
-      val yearIso = SimpleDateFormat("yyyy", Locale.US).format(nowDate)
+      val monthIso = todayIso.take(7)
+      val yearIso = todayIso.take(4)
+      val targetDates = linkedSetOf(yesterdayIso, todayIso)
 
-      // 1. Update today's DailyHistoryEntity and DAY EnergyPeriodEntity with latest live values
-      val existingToday = dailyHistoryDao.getByDate(dayIso)
-      val todayH = hoymilesOk?.energyTodayKwh ?: existingToday?.hoymilesKwh ?: 0.0
-      val todayX = hyxiOk?.energyTodayKwh ?: existingToday?.hyxiKwh ?: 0.0
-      dailyHistoryDao.upsert(
-        DailyHistoryEntity(
-          date = dayIso,
-          hoymilesKwh = todayH,
-          hyxiKwh = todayX,
-          totalKwh = todayH + todayX,
-          updatedAt = nowMillis,
+      val livoltekByDate =
+        livoltekOk?.dailySamples
+          ?.filter { it.dateTime in targetDates }
+          ?.let { LivoltekChargingSampleResponse.aggregateByDate(it) }
+          .orEmpty()
+      val tuyaByDate = tuyaOk?.dailyTotals.orEmpty()
+
+      // Strictly update D and D-1 records across all 4 sources without clobbering unconfigured/failed sources
+      for (dateIso in targetDates) {
+        val existingDay = dailyHistoryDao.getByDate(dateIso)
+        val hVal =
+          if (dateIso == todayIso) hoymilesQuickDays[dateIso] ?: hoymilesOk?.energyTodayKwh
+          else hoymilesQuickDays[dateIso]
+        val xVal =
+          if (dateIso == todayIso) hyxiQuickDays[dateIso] ?: hyxiOk?.energyTodayKwh
+          else hyxiQuickDays[dateIso]
+        val lSample = livoltekByDate[dateIso]
+        val lEnergy = lSample?.chargeEnergyKwh ?: if (dateIso == todayIso) livoltekOk?.todayKwh else null
+        val lCharges = lSample?.chargeNum ?: if (dateIso == todayIso) livoltekOk?.todayCharges else null
+        val tSample = tuyaByDate[dateIso]
+
+        if (hVal == null && xVal == null && lEnergy == null && tSample == null) continue
+
+        val finalH = hVal ?: existingDay?.hoymilesKwh ?: 0.0
+        val finalX = xVal ?: existingDay?.hyxiKwh ?: 0.0
+        val finalL = lEnergy ?: existingDay?.livoltekKwh ?: 0.0
+        val finalLCharges = lCharges ?: existingDay?.livoltekCharges ?: 0
+        val finalTImp = tSample?.importKwh ?: existingDay?.tuyaImportKwh ?: 0.0
+        val finalTExp = tSample?.exportKwh ?: existingDay?.tuyaExportKwh ?: 0.0
+
+        dailyHistoryDao.upsert(
+          DailyHistoryEntity(
+            date = dateIso,
+            hoymilesKwh = finalH,
+            hyxiKwh = finalX,
+            totalKwh = finalH + finalX,
+            updatedAt = nowMillis,
+            livoltekKwh = finalL,
+            livoltekCharges = finalLCharges,
+            tuyaImportKwh = finalTImp,
+            tuyaExportKwh = finalTExp,
+          )
         )
-      )
+        mergeAndUpsertPeriod(
+          granularity = PeriodGranularity.DAY,
+          dateIso = dateIso,
+          hoymilesKwh = hVal,
+          hyxiKwh = xVal,
+          livoltekKwh = lEnergy,
+          livoltekCharges = lCharges,
+          tuyaImportKwh = tSample?.importKwh,
+          tuyaExportKwh = tSample?.exportKwh,
+          nowMillis = nowMillis,
+        )
+      }
 
-      mergeAndUpsertPeriod(
-        granularity = PeriodGranularity.DAY,
-        dateIso = dayIso,
-        hoymilesKwh = hoymilesOk?.energyTodayKwh,
-        hyxiKwh = hyxiOk?.energyTodayKwh,
-        nowMillis = nowMillis,
-      )
+      // Recompute affected month(s) (includes previous month if D-1 crossed boundary)
+      val affectedMonths = targetDates.map { it.take(7) }.distinct()
+      for (mIso in affectedMonths) {
+        val monthDays =
+          energyPeriodDao.getByGranularityAndPrefix(PeriodGranularity.DAY.storageKey, mIso)
+        val localHoymilesMonthSum =
+          if (monthDays.any { it.hoymilesAvailable }) monthDays.sumOf { it.hoymilesKwh } else null
+        val localHyxiMonthSum =
+          if (monthDays.any { it.hyxiAvailable }) monthDays.sumOf { it.hyxiKwh } else null
+        val localLivoltekMonthSum =
+          if (monthDays.any { it.livoltekAvailable }) monthDays.sumOf { it.livoltekKwh } else null
+        val localLivoltekMonthCharges =
+          if (monthDays.any { it.livoltekAvailable }) monthDays.sumOf { it.livoltekCharges } else null
+        val localTuyaImpMonthSum =
+          if (monthDays.any { it.tuyaAvailable }) monthDays.sumOf { it.tuyaImportKwh } else null
+        val localTuyaExpMonthSum =
+          if (monthDays.any { it.tuyaAvailable }) monthDays.sumOf { it.tuyaExportKwh } else null
 
-      // 2. Incrementally recompute current MONTH from local DAY records + any authoritative API month value
-      val monthDays =
-        energyPeriodDao.getByGranularityAndPrefix(PeriodGranularity.DAY.storageKey, monthIso)
-      val localHoymilesMonthSum =
-        if (monthDays.any { it.hoymilesAvailable }) monthDays.sumOf { it.hoymilesKwh } else null
-      val localHyxiMonthSum =
-        if (monthDays.any { it.hyxiAvailable }) monthDays.sumOf { it.hyxiKwh } else null
+        val isCurrentMonth = mIso == monthIso
+        val resolvedHoymilesMonth =
+          combineBestTotal(if (isCurrentMonth) hoymilesOk?.energyMonthKwh else null, localHoymilesMonthSum)
+        val resolvedHyxiMonth =
+          combineBestTotal(if (isCurrentMonth) hyxiOk?.energyMonthKwh else null, localHyxiMonthSum)
+        val resolvedLivoltekMonth =
+          combineBestTotal(if (isCurrentMonth) livoltekOk?.monthKwh else null, localLivoltekMonthSum)
+        val resolvedLivoltekMonthCharges =
+          when {
+            isCurrentMonth && livoltekOk != null && localLivoltekMonthCharges != null ->
+              maxOf(livoltekOk.monthCharges, localLivoltekMonthCharges)
+            isCurrentMonth && livoltekOk != null -> livoltekOk.monthCharges
+            else -> localLivoltekMonthCharges
+          }
 
-      val resolvedHoymilesMonth =
-        combineBestTotal(hoymilesOk?.energyMonthKwh, localHoymilesMonthSum)
-      val resolvedHyxiMonth =
-        combineBestTotal(hyxiOk?.energyMonthKwh, localHyxiMonthSum)
+        mergeAndUpsertPeriod(
+          granularity = PeriodGranularity.MONTH,
+          dateIso = mIso,
+          hoymilesKwh = resolvedHoymilesMonth,
+          hyxiKwh = resolvedHyxiMonth,
+          livoltekKwh = resolvedLivoltekMonth,
+          livoltekCharges = resolvedLivoltekMonthCharges,
+          tuyaImportKwh = localTuyaImpMonthSum,
+          tuyaExportKwh = localTuyaExpMonthSum,
+          nowMillis = nowMillis,
+        )
+      }
 
-      mergeAndUpsertPeriod(
-        granularity = PeriodGranularity.MONTH,
-        dateIso = monthIso,
-        hoymilesKwh = resolvedHoymilesMonth,
-        hyxiKwh = resolvedHyxiMonth,
-        nowMillis = nowMillis,
-      )
+      // Recompute affected year(s)
+      val affectedYears = targetDates.map { it.take(4) }.distinct()
+      for (yIso in affectedYears) {
+        val yearMonths =
+          energyPeriodDao.getByGranularityAndPrefix(PeriodGranularity.MONTH.storageKey, yIso)
+        val localHoymilesYearSum =
+          if (yearMonths.any { it.hoymilesAvailable }) yearMonths.sumOf { it.hoymilesKwh } else null
+        val localHyxiYearSum =
+          if (yearMonths.any { it.hyxiAvailable }) yearMonths.sumOf { it.hyxiKwh } else null
+        val localLivoltekYearSum =
+          if (yearMonths.any { it.livoltekAvailable }) yearMonths.sumOf { it.livoltekKwh } else null
+        val localLivoltekYearCharges =
+          if (yearMonths.any { it.livoltekAvailable }) yearMonths.sumOf { it.livoltekCharges } else null
+        val localTuyaImpYearSum =
+          if (yearMonths.any { it.tuyaAvailable }) yearMonths.sumOf { it.tuyaImportKwh } else null
+        val localTuyaExpYearSum =
+          if (yearMonths.any { it.tuyaAvailable }) yearMonths.sumOf { it.tuyaExportKwh } else null
 
-      // 3. Incrementally recompute current YEAR from local MONTH records + any authoritative API year value
-      val yearMonths =
-        energyPeriodDao.getByGranularityAndPrefix(PeriodGranularity.MONTH.storageKey, yearIso)
-      val localHoymilesYearSum =
-        if (yearMonths.any { it.hoymilesAvailable }) yearMonths.sumOf { it.hoymilesKwh } else null
-      val localHyxiYearSum =
-        if (yearMonths.any { it.hyxiAvailable }) yearMonths.sumOf { it.hyxiKwh } else null
+        val isCurrentYear = yIso == yearIso
+        val resolvedHoymilesYear =
+          combineBestTotal(if (isCurrentYear) hoymilesOk?.energyYearKwh else null, localHoymilesYearSum)
+        val resolvedHyxiYear =
+          combineBestTotal(if (isCurrentYear) hyxiOk?.energyYearKwh else null, localHyxiYearSum)
 
-      val resolvedHoymilesYear =
-        combineBestTotal(hoymilesOk?.energyYearKwh, localHoymilesYearSum)
-      val resolvedHyxiYear =
-        combineBestTotal(hyxiOk?.energyYearKwh, localHyxiYearSum)
-
-      mergeAndUpsertPeriod(
-        granularity = PeriodGranularity.YEAR,
-        dateIso = yearIso,
-        hoymilesKwh = resolvedHoymilesYear,
-        hyxiKwh = resolvedHyxiYear,
-        nowMillis = nowMillis,
-      )
+        mergeAndUpsertPeriod(
+          granularity = PeriodGranularity.YEAR,
+          dateIso = yIso,
+          hoymilesKwh = resolvedHoymilesYear,
+          hyxiKwh = resolvedHyxiYear,
+          livoltekKwh = localLivoltekYearSum,
+          livoltekCharges = localLivoltekYearCharges,
+          tuyaImportKwh = localTuyaImpYearSum,
+          tuyaExportKwh = localTuyaExpYearSum,
+          nowMillis = nowMillis,
+        )
+      }
+      val _unused = nowDate
     }
   }
 
@@ -647,11 +1171,33 @@ class SolarRepository(
       if (monthIso.length != 7) continue
       val hSum = if (days.any { it.hoymilesAvailable }) days.sumOf { it.hoymilesKwh } else null
       val xSum = if (days.any { it.hyxiAvailable }) days.sumOf { it.hyxiKwh } else null
+      val lSum = if (days.any { it.livoltekAvailable }) days.sumOf { it.livoltekKwh } else null
+      val lChargesSum = if (days.any { it.livoltekAvailable }) days.sumOf { it.livoltekCharges } else null
+      val tImpSum = if (days.any { it.tuyaAvailable }) days.sumOf { it.tuyaImportKwh } else null
+      val tExpSum = if (days.any { it.tuyaAvailable }) days.sumOf { it.tuyaExportKwh } else null
       val existing =
         energyPeriodDao.getByKey(EnergyPeriodEntity.buildKey(PeriodGranularity.MONTH, monthIso))
       val bestH = combineBestTotal(existing?.takeIf { it.hoymilesAvailable }?.hoymilesKwh, hSum)
       val bestX = combineBestTotal(existing?.takeIf { it.hyxiAvailable }?.hyxiKwh, xSum)
-      mergeAndUpsertPeriod(PeriodGranularity.MONTH, monthIso, bestH, bestX, nowMillis)
+      val bestL = combineBestTotal(existing?.takeIf { it.livoltekAvailable }?.livoltekKwh, lSum)
+      val bestLCharges =
+        when {
+          existing?.livoltekAvailable == true && lChargesSum != null ->
+            maxOf(existing.livoltekCharges, lChargesSum)
+          existing?.livoltekAvailable == true -> existing.livoltekCharges
+          else -> lChargesSum
+        }
+      mergeAndUpsertPeriod(
+        granularity = PeriodGranularity.MONTH,
+        dateIso = monthIso,
+        hoymilesKwh = bestH,
+        hyxiKwh = bestX,
+        livoltekKwh = bestL,
+        livoltekCharges = bestLCharges,
+        tuyaImportKwh = tImpSum,
+        tuyaExportKwh = tExpSum,
+        nowMillis = nowMillis,
+      )
     }
 
     val allMonths =
@@ -661,11 +1207,33 @@ class SolarRepository(
       if (yearIso.length != 4) continue
       val hSum = if (months.any { it.hoymilesAvailable }) months.sumOf { it.hoymilesKwh } else null
       val xSum = if (months.any { it.hyxiAvailable }) months.sumOf { it.hyxiKwh } else null
+      val lSum = if (months.any { it.livoltekAvailable }) months.sumOf { it.livoltekKwh } else null
+      val lChargesSum = if (months.any { it.livoltekAvailable }) months.sumOf { it.livoltekCharges } else null
+      val tImpSum = if (months.any { it.tuyaAvailable }) months.sumOf { it.tuyaImportKwh } else null
+      val tExpSum = if (months.any { it.tuyaAvailable }) months.sumOf { it.tuyaExportKwh } else null
       val existing =
         energyPeriodDao.getByKey(EnergyPeriodEntity.buildKey(PeriodGranularity.YEAR, yearIso))
       val bestH = combineBestTotal(existing?.takeIf { it.hoymilesAvailable }?.hoymilesKwh, hSum)
       val bestX = combineBestTotal(existing?.takeIf { it.hyxiAvailable }?.hyxiKwh, xSum)
-      mergeAndUpsertPeriod(PeriodGranularity.YEAR, yearIso, bestH, bestX, nowMillis)
+      val bestL = combineBestTotal(existing?.takeIf { it.livoltekAvailable }?.livoltekKwh, lSum)
+      val bestLCharges =
+        when {
+          existing?.livoltekAvailable == true && lChargesSum != null ->
+            maxOf(existing.livoltekCharges, lChargesSum)
+          existing?.livoltekAvailable == true -> existing.livoltekCharges
+          else -> lChargesSum
+        }
+      mergeAndUpsertPeriod(
+        granularity = PeriodGranularity.YEAR,
+        dateIso = yearIso,
+        hoymilesKwh = bestH,
+        hyxiKwh = bestX,
+        livoltekKwh = bestL,
+        livoltekCharges = bestLCharges,
+        tuyaImportKwh = tImpSum,
+        tuyaExportKwh = tExpSum,
+        nowMillis = nowMillis,
+      )
     }
   }
 
@@ -674,16 +1242,33 @@ class SolarRepository(
     dateIso: String,
     hoymilesKwh: Double?,
     hyxiKwh: Double?,
+    livoltekKwh: Double? = null,
+    livoltekCharges: Int? = null,
+    tuyaImportKwh: Double? = null,
+    tuyaExportKwh: Double? = null,
     nowMillis: Long,
   ) {
-    if (hoymilesKwh == null && hyxiKwh == null) return
+    if (
+      hoymilesKwh == null &&
+        hyxiKwh == null &&
+        livoltekKwh == null &&
+        tuyaImportKwh == null &&
+        tuyaExportKwh == null
+    ) return
     val key = EnergyPeriodEntity.buildKey(granularity, dateIso)
     val existing = energyPeriodDao.getByKey(key)
 
     val finalH = hoymilesKwh ?: existing?.hoymilesKwh ?: 0.0
     val finalX = hyxiKwh ?: existing?.hyxiKwh ?: 0.0
+    val finalL = livoltekKwh ?: existing?.livoltekKwh ?: 0.0
+    val finalLCharges = livoltekCharges ?: existing?.livoltekCharges ?: 0
+    val finalTImp = tuyaImportKwh ?: existing?.tuyaImportKwh ?: 0.0
+    val finalTExp = tuyaExportKwh ?: existing?.tuyaExportKwh ?: 0.0
     val hAvailable = (hoymilesKwh != null) || (existing?.hoymilesAvailable == true)
     val xAvailable = (hyxiKwh != null) || (existing?.hyxiAvailable == true)
+    val lAvailable = (livoltekKwh != null) || (existing?.livoltekAvailable == true)
+    val tAvailable =
+      (tuyaImportKwh != null || tuyaExportKwh != null) || (existing?.tuyaAvailable == true)
 
     energyPeriodDao.upsert(
       EnergyPeriodEntity(
@@ -696,6 +1281,12 @@ class SolarRepository(
         hoymilesAvailable = hAvailable,
         hyxiAvailable = xAvailable,
         updatedAtMillis = nowMillis,
+        livoltekKwh = finalL,
+        livoltekCharges = finalLCharges,
+        livoltekAvailable = lAvailable,
+        tuyaImportKwh = finalTImp,
+        tuyaExportKwh = finalTExp,
+        tuyaAvailable = tAvailable,
       )
     )
   }
@@ -2085,8 +2676,648 @@ class SolarRepository(
     }
   }
 
+  private suspend fun getOrLoginLivoltekSession(
+    credentials: SolarCredentials,
+    forceRefresh: Boolean,
+  ): CachedLivoltekSession =
+    livoltekMutex.withLock {
+      val username = credentials.livoltekUsername.trim()
+      val password = credentials.livoltekPassword
+      val nowMillis = System.currentTimeMillis()
+      if (!forceRefresh) {
+        val cached = credentialsStore.getCachedLivoltekSession(username, nowMillis)
+        if (cached != null) return@withLock cached
+      }
+
+      val request =
+        LivoltekLoginRequest(
+          loginAccount = username,
+          password = CryptoUtils.md5HexLower(password),
+          language = "en",
+          deviceType = 0,
+          imageCode = "",
+          imageId = "",
+        )
+      val response = networkClients.livoltekApiService.login(request)
+      val body = response.body()
+      if (!response.isSuccessful || body == null || !body.isSuccessful()) {
+        val errText =
+          body?.errorSummary()
+            ?: runCatching { response.errorBody()?.string()?.take(200) }.getOrNull()
+            ?: "HTTP ${response.code()}"
+        throw LivoltekApiException(
+          message = errText,
+          diagnostic = "[Livoltek] POST nbp/login/customer | http=${response.code()} | msgCode=${body?.msgCode} | msg=$errText",
+        )
+      }
+      val data = body.data
+      val accessToken = data?.accessToken?.takeIf { it.isNotBlank() }
+      val ownerId = data?.owner?.id?.takeIf { it > 0L }
+      val expiryMillis = data?.sessionExpiryTime ?: (nowMillis + 3_600_000L)
+      if (accessToken == null || ownerId == null) {
+        throw LivoltekApiException(
+          message = "Token ou owner.id ausente na resposta Livoltek",
+          diagnostic = "[Livoltek] POST nbp/login/customer | tokenPresent=${accessToken != null} | ownerId=$ownerId",
+        )
+      }
+      val session =
+        CachedLivoltekSession(
+          accessToken = accessToken,
+          ownerId = ownerId,
+          sessionExpiryTimeMillis = expiryMillis,
+        )
+      credentialsStore.saveCachedLivoltekSession(username, session)
+      session
+    }
+
+  private suspend fun executeLivoltekChargingSample(
+    credentials: SolarCredentials,
+    timeType: Int,
+    startTime: String,
+    endTime: String,
+  ): Pair<List<LivoltekParsedSample>, Long> {
+    var session = getOrLoginLivoltekSession(credentials, forceRefresh = false)
+    val req =
+      LivoltekChargingSampleRequest(
+        id = session.ownerId,
+        objectType = 4,
+        timeType = timeType,
+        full = 1,
+        startTime = startTime,
+        endTime = endTime,
+      )
+    var resp =
+      networkClients.livoltekApiService.getChargingSample(
+        authorization = "Bearer ${session.accessToken}",
+        token = session.accessToken,
+        request = req,
+      )
+    var body = resp.body()
+    val needsRetry =
+      resp.code() == 401 ||
+        body?.msgCode?.contains("token", ignoreCase = true) == true ||
+        body?.msgCode?.contains("auth", ignoreCase = true) == true ||
+        body?.msgCode?.contains("login", ignoreCase = true) == true
+    if (needsRetry) {
+      credentialsStore.clearCachedLivoltekSession()
+      session = getOrLoginLivoltekSession(credentials, forceRefresh = true)
+      resp =
+        networkClients.livoltekApiService.getChargingSample(
+          authorization = "Bearer ${session.accessToken}",
+          token = session.accessToken,
+          request = req.copy(id = session.ownerId),
+        )
+      body = resp.body()
+    }
+    if (!resp.isSuccessful || body == null || !body.isSuccessful()) {
+      val errText = body?.errorSummary() ?: "HTTP ${resp.code()}"
+      throw LivoltekApiException(
+        message = errText,
+        diagnostic =
+          "[Livoltek] getCharingSample(type=$timeType, $startTime..$endTime) | http=${resp.code()} | msgCode=${body?.msgCode} | msg=$errText",
+      )
+    }
+    return body.extractParsedSamples() to session.ownerId
+  }
+
+  private suspend fun fetchHoymilesQuickDays(
+    credentials: SolarCredentials,
+    yesterdayIso: String,
+    todayIso: String,
+  ): Map<String, Double> {
+    val stationId = credentials.hoymilesStationId.trim().toLongOrNull() ?: return emptyMap()
+    val targetDates = setOf(yesterdayIso, todayIso)
+    val targetMonths = listOf(yesterdayIso.take(7), todayIso.take(7)).distinct()
+    val collected = LinkedHashMap<String, Double>()
+    return try {
+      var token = getOrLoginHoymilesToken(credentials, forceRefresh = false)
+      for (ym in targetMonths) {
+        val reqDate = "$ym-01"
+        var resp =
+          networkClients.hoymilesApiService.countEqByDayOfMonth(
+            token = token,
+            request = HoymilesProtobufHistoryRequest(sid = stationId, date = reqDate, pbVer = 1),
+          )
+        var bytes = if (resp.isSuccessful) resp.body()?.bytes() else null
+        if (resp.code() == 401 || (bytes != null && bytes.isEmpty())) {
+          token = getOrLoginHoymilesToken(credentials, forceRefresh = true)
+          resp =
+            networkClients.hoymilesApiService.countEqByDayOfMonth(
+              token = token,
+              request = HoymilesProtobufHistoryRequest(sid = stationId, date = reqDate, pbVer = 1),
+            )
+          bytes = if (resp.isSuccessful) resp.body()?.bytes() else null
+        }
+        if (bytes != null && bytes.isNotEmpty()) {
+          val parsed = HoymilesProtobufParser.parseMonthlyProtobuf(bytes, ym)
+          parsed.filterKeys { it in targetDates }.forEach { (k, v) -> collected[k] = v }
+        }
+      }
+      collected
+    } catch (ce: CancellationException) {
+      throw ce
+    } catch (_: Exception) {
+      collected
+    }
+  }
+
+  private suspend fun fetchHyxiQuickDays(
+    credentials: SolarCredentials,
+    plantId: String?,
+    yesterdayIso: String,
+    todayIso: String,
+  ): Map<String, Double> {
+    val resolvedPlantId =
+      plantId?.trim()?.takeIf { it.isNotBlank() }
+        ?: networkClients.hyxiAuthContext.lastPlantId?.trim()?.takeIf { it.isNotBlank() }
+        ?: return emptyMap()
+    val targetDates = setOf(yesterdayIso, todayIso)
+    val targetMonths = listOf(yesterdayIso.take(7), todayIso.take(7)).distinct()
+    val nowCal = Calendar.getInstance()
+    val collected = LinkedHashMap<String, Double>()
+    return try {
+      val service = networkClients.getHyxiApiService(credentials.hyxiBaseUrl)
+      ensureHyxiToken(service = service, credentials = credentials, forceRefresh = false)
+      for (ym in targetMonths) {
+        val range = buildMonthDateRange(ym, nowCal)
+        val (parsed, _) =
+          executeHyxiStat(
+            service = service,
+            credentials = credentials,
+            plantId = resolvedPlantId,
+            timeType = "2",
+            startTime = ym,
+          )
+        val body = parsed.body
+        if (parsed.isHttpOk && body != null && body.isSuccessful()) {
+          val dayMap =
+            body.extractStatSeries(timeType = "2", gson = networkClients.apiGson)
+              .ifEmpty { body.extractDailyKwhMap(fallbackEndDate = range.endDate) }
+          dayMap.filterKeys { it in targetDates }.forEach { (k, v) -> collected[k] = v }
+        }
+      }
+      collected
+    } catch (ce: CancellationException) {
+      throw ce
+    } catch (_: Exception) {
+      collected
+    }
+  }
+
+  private suspend fun fetchLivoltekCurrentMonth(
+    credentials: SolarCredentials,
+    yesterdayIso: String? = null,
+  ): LivoltekFetchOutcome {
+    return try {
+      val nowCal = Calendar.getInstance()
+      val sdf = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+      val todayIso = sdf.format(nowCal.time)
+      val monthIso = todayIso.take(7)
+      val (startTime, endTime) = buildLivoltekMonthBounds(monthIso)
+
+      val (rawSamples, ownerId) =
+        executeLivoltekChargingSample(
+          credentials = credentials,
+          timeType = 1,
+          startTime = startTime,
+          endTime = endTime,
+        )
+      val samples =
+        LivoltekChargingSampleResponse.aggregateByDate(
+            rawSamples.filter { it.dateTime <= todayIso }
+          )
+          .values
+          .toMutableList()
+      val todaySample = samples.firstOrNull { it.dateTime == todayIso }
+      val monthKwh = samples.sumOf { it.chargeEnergyKwh }
+      val monthCharges = samples.sumOf { it.chargeNum }
+      val monthHours = samples.sumOf { it.chargeTimeHours }
+
+      // If yesterday crossed the month boundary, fetch only yesterday's month to keep D-1 accurate
+      val yesterdayMonthIso = yesterdayIso?.take(7)
+      if (!yesterdayMonthIso.isNullOrBlank() && yesterdayMonthIso != monthIso) {
+        runCatching {
+          val (prevStart, prevEnd) = buildLivoltekMonthBounds(yesterdayMonthIso)
+          val (prevRaw, _) =
+            executeLivoltekChargingSample(
+              credentials = credentials,
+              timeType = 1,
+              startTime = prevStart,
+              endTime = prevEnd,
+            )
+          val prevSample =
+            LivoltekChargingSampleResponse.aggregateByDate(
+                prevRaw.filter { it.dateTime == yesterdayIso }
+              )[yesterdayIso]
+          if (prevSample != null) {
+            samples.add(prevSample)
+          }
+        }
+      }
+
+      LivoltekFetchOutcome.Success(
+        todayKwh = todaySample?.chargeEnergyKwh ?: 0.0,
+        todayCharges = todaySample?.chargeNum ?: 0,
+        todayHours = todaySample?.chargeTimeHours ?: 0.0,
+        monthKwh = monthKwh,
+        monthCharges = monthCharges,
+        monthHours = monthHours,
+        dailySamples = samples,
+        ownerId = ownerId,
+      )
+    } catch (ce: CancellationException) {
+      throw ce
+    } catch (e: LivoltekApiException) {
+      LivoltekFetchOutcome.Error(message = "Livoltek: ${e.message}", diagnosticDetails = e.diagnostic)
+    } catch (e: Exception) {
+      LivoltekFetchOutcome.Error(
+        message = "Livoltek: ${e.message ?: e::class.java.simpleName}",
+        diagnosticDetails = "[Livoltek] Exception: ${e::class.java.simpleName} ${e.message}",
+      )
+    }
+  }
+
+  private suspend fun fetchLivoltekHistoricalSeries(
+    credentials: SolarCredentials,
+    plan: HistorySyncPlan,
+  ): LivoltekHistoryResult {
+    val dailyMap = LinkedHashMap<String, LivoltekParsedSample>()
+    val monthlyMap = LinkedHashMap<String, LivoltekParsedSample>()
+    val diag = StringBuilder("[Livoltek History]\n")
+    var anySuccess = false
+
+    return try {
+      val nowCal = Calendar.getInstance()
+      val currentYear = nowCal.get(Calendar.YEAR)
+      val currentMonthIso = SimpleDateFormat("yyyy-MM", Locale.US).format(nowCal.time)
+      val prevMonthCal = (nowCal.clone() as Calendar).apply { add(Calendar.MONTH, -1) }
+      val prevMonthIso = SimpleDateFormat("yyyy-MM", Locale.US).format(prevMonthCal.time)
+
+      val yearsToFetch: List<String> =
+        when (plan) {
+          is HistorySyncPlan.FullBackfillFromYear ->
+            (plan.startYear..currentYear).map { it.toString().padStart(4, '0') }
+          is HistorySyncPlan.IncrementalTodayAndYesterday ->
+            listOf(plan.yesterdayIso.take(4), plan.todayIso.take(4)).distinct()
+          is HistorySyncPlan.SpecificPeriod ->
+            listOfNotNull(
+              plan.yearIso?.take(4)?.filter { it.isDigit() }?.takeIf { it.length == 4 }
+                ?: plan.monthIso?.take(4)?.takeIf { it.length == 4 }
+                ?: currentYear.toString().padStart(4, '0')
+            )
+        }
+
+      val monthsToFetch = linkedSetOf<String>()
+
+      // 1. Annual monthly breakdown (timeType = 2)
+      for (yearStr in yearsToFetch) {
+        try {
+          val (samples, _) =
+            executeLivoltekChargingSample(
+              credentials = credentials,
+              timeType = 2,
+              startTime = "$yearStr-01-01 00:00:00",
+              endTime = "$yearStr-12-01 00:00:00",
+            )
+          anySuccess = true
+          samples.forEach { sample ->
+            if (sample.dateTime.length == 7) {
+              monthlyMap[sample.dateTime] = sample
+              if (plan is HistorySyncPlan.FullBackfillFromYear && sample.chargeEnergyKwh > 0.001) {
+                monthsToFetch.add(sample.dateTime)
+              }
+            }
+          }
+          diag.appendLine("type=2($yearStr): parsed=${samples.size}")
+        } catch (e: Exception) {
+          diag.appendLine("type=2($yearStr) err=${e.message}")
+        }
+      }
+
+      // 2. Daily breakdown (timeType = 1): always current + previous month for incremental/full
+      when (plan) {
+        is HistorySyncPlan.FullBackfillFromYear -> {
+          monthsToFetch.add(prevMonthIso)
+          monthsToFetch.add(currentMonthIso)
+        }
+        is HistorySyncPlan.IncrementalTodayAndYesterday -> {
+          monthsToFetch.add(prevMonthIso)
+          monthsToFetch.add(currentMonthIso)
+        }
+        is HistorySyncPlan.SpecificPeriod -> {
+          if (!plan.monthIso.isNullOrBlank()) {
+            monthsToFetch.add(plan.monthIso)
+          }
+        }
+      }
+
+      val todayIso = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(nowCal.time)
+      for (ym in monthsToFetch) {
+        val (startTime, endTime) = buildLivoltekMonthBounds(ym)
+        try {
+          val (samples, _) =
+            executeLivoltekChargingSample(
+              credentials = credentials,
+              timeType = 1,
+              startTime = startTime,
+              endTime = endTime,
+            )
+          anySuccess = true
+          val aggregatedDaily =
+            LivoltekChargingSampleResponse.aggregateByDate(
+              samples.filter { it.dateTime.length == 10 && it.dateTime <= todayIso }
+            )
+          aggregatedDaily.forEach { (dateKey, sample) ->
+            dailyMap[dateKey] = sample
+          }
+          diag.appendLine("type=1($ym): parsed=${aggregatedDaily.size}")
+        } catch (e: Exception) {
+          diag.appendLine("type=1($ym) err=${e.message}")
+        }
+      }
+
+      LivoltekHistoryResult(
+        dailySamples = dailyMap,
+        monthlySamples = monthlyMap,
+        diagnostic = diag.toString().trim(),
+        succeeded = anySuccess,
+      )
+    } catch (ce: CancellationException) {
+      throw ce
+    } catch (e: Exception) {
+      diag.appendLine("Exception: ${e::class.java.simpleName} ${e.message}")
+      LivoltekHistoryResult(
+        dailySamples = dailyMap,
+        monthlySamples = monthlyMap,
+        diagnostic = diag.toString().trim(),
+        succeeded = false,
+      )
+    }
+  }
+
+  private class LivoltekApiException(
+    override val message: String,
+    val diagnostic: String,
+  ) : Exception(message)
+
+  private class TuyaApiException(
+    override val message: String,
+    val diagnostic: String,
+  ) : Exception(message)
+
+  private suspend fun getOrLoginTuyaToken(
+    credentials: SolarCredentials,
+    forceRefresh: Boolean,
+  ): String =
+    tuyaMutex.withLock {
+      val clientId = credentials.tuyaClientId.trim()
+      val clientSecret = credentials.tuyaClientSecret.trim()
+      val baseUrl = EncryptedCredentialsStorage.normalizeTuyaBaseUrl(credentials.tuyaBaseUrl)
+      val nowMillis = System.currentTimeMillis()
+      val authContext = networkClients.tuyaAuthContext
+      authContext.updateCredentials(clientId = clientId, clientSecret = clientSecret)
+
+      if (!forceRefresh && authContext.hasValidToken(nowMillis)) {
+        return@withLock authContext.accessToken
+      }
+      if (!forceRefresh) {
+        val cached =
+          credentialsStore.getCachedTuyaSession(
+            clientId = clientId,
+            baseUrl = baseUrl,
+            nowMillis = nowMillis,
+          )
+        if (cached != null) {
+          authContext.accessToken = cached.accessToken
+          authContext.tokenExpiresAtMillis = cached.expiresAtMillis
+          return@withLock cached.accessToken
+        }
+      }
+
+      authContext.clearToken()
+      credentialsStore.clearCachedTuyaSession()
+
+      val service = networkClients.getTuyaApiService(baseUrl)
+      val response = service.getToken(grantType = 1)
+      val body = response.body()
+      if (!response.isSuccessful || body == null || !body.isSuccessful()) {
+        val errText = body?.errorSummary() ?: "HTTP ${response.code()}"
+        throw TuyaApiException(
+          message = errText,
+          diagnostic = "[Tuya] GET v1.0/token | http=${response.code()} | code=${body?.code} | msg=$errText",
+        )
+      }
+      val token = body.result?.accessToken?.takeIf { it.isNotBlank() }
+        ?: throw TuyaApiException(
+          message = "access_token Tuya ausente",
+          diagnostic = "[Tuya] GET v1.0/token | token ausente",
+        )
+      val expireSeconds = (body.result.expireTime ?: 7200L).coerceAtLeast(120L)
+      val expiresAtMillis = nowMillis + (expireSeconds * 1000L)
+      authContext.accessToken = token
+      authContext.tokenExpiresAtMillis = expiresAtMillis
+      credentialsStore.saveCachedTuyaSession(
+        clientId = clientId,
+        baseUrl = baseUrl,
+        session = CachedTuyaSession(accessToken = token, expiresAtMillis = expiresAtMillis),
+      )
+      token
+    }
+
+  private fun isTuyaTokenExpired(httpCode: Int, tuyaCode: Int?): Boolean {
+    return httpCode == 401 || tuyaCode == 1010 || tuyaCode == 1011
+  }
+
+  private suspend fun fetchTuyaRealtime(
+    credentials: SolarCredentials,
+    nowMillis: Long,
+  ): TuyaRealtimeMetrics? {
+    val baseUrl = EncryptedCredentialsStorage.normalizeTuyaBaseUrl(credentials.tuyaBaseUrl)
+    val deviceId = credentials.tuyaDeviceId.trim()
+    val service = networkClients.getTuyaApiService(baseUrl)
+    getOrLoginTuyaToken(credentials, forceRefresh = false)
+    var resp = service.getShadowProperties(deviceId = deviceId)
+    var body = resp.body()
+    if (isTuyaTokenExpired(resp.code(), body?.code)) {
+      getOrLoginTuyaToken(credentials, forceRefresh = true)
+      resp = service.getShadowProperties(deviceId = deviceId)
+      body = resp.body()
+    }
+    if (!resp.isSuccessful || body == null || !body.isSuccessful()) {
+      val errText = body?.errorSummary() ?: "HTTP ${resp.code()}"
+      throw TuyaApiException(
+        message = errText,
+        diagnostic = "[Tuya] shadow/properties | http=${resp.code()} | code=${body?.code} | msg=$errText",
+      )
+    }
+    return body.extractRealtimeMetrics(updatedAtMillis = nowMillis)
+  }
+
+  suspend fun fetchTuyaRealtimeSnapshot(): Result<TuyaRealtimeMetrics?> {
+    val credentials = credentialsStore.getCredentials()
+    if (!credentials.isTuyaConfigured) return Result.success(null)
+    return try {
+      Result.success(fetchTuyaRealtime(credentials, System.currentTimeMillis()))
+    } catch (ce: CancellationException) {
+      throw ce
+    } catch (e: Exception) {
+      Result.failure(e)
+    }
+  }
+
+  private suspend fun fetchTuyaDayTotals(
+    credentials: SolarCredentials,
+    dateIso: String,
+    nowMillis: Long,
+    todayRealtime: TuyaRealtimeMetrics? = null,
+  ): TuyaDailyTotals? {
+    val baseUrl = EncryptedCredentialsStorage.normalizeTuyaBaseUrl(credentials.tuyaBaseUrl)
+    val deviceId = credentials.tuyaDeviceId.trim()
+    val service = networkClients.getTuyaApiService(baseUrl)
+    val windows = TuyaDataUtils.buildDayWindows(dateIso = dateIso, nowMillis = nowMillis)
+
+    suspend fun queryWindowForCode(
+      code: String,
+      startMs: Long,
+      endMs: Long,
+    ): com.example.data.remote.TuyaReportLogsResponse? {
+      getOrLoginTuyaToken(credentials, forceRefresh = false)
+      var resp =
+        service.getReportLogs(
+          deviceId = deviceId,
+          codes = code,
+          startTime = startMs,
+          endTime = endMs,
+          size = TuyaDataUtils.REPORT_LOGS_PAGE_SIZE,
+        )
+      var body = resp.body()
+      if (isTuyaTokenExpired(resp.code(), body?.code)) {
+        getOrLoginTuyaToken(credentials, forceRefresh = true)
+        resp =
+          service.getReportLogs(
+            deviceId = deviceId,
+            codes = code,
+            startTime = startMs,
+            endTime = endMs,
+            size = TuyaDataUtils.REPORT_LOGS_PAGE_SIZE,
+          )
+        body = resp.body()
+      }
+      if (!resp.isSuccessful || body == null || !body.isSuccessful()) {
+        return null
+      }
+      return body
+    }
+
+    suspend fun queryStartWindowWithFallback(
+      code: String,
+    ): com.example.data.remote.TuyaReportLogsResponse? {
+      val initial = queryWindowForCode(code, windows.startWindowFromMs, windows.startWindowToMs)
+      if (
+        initial != null && initial.extractNumericValuesByCode(code).isNotEmpty()
+      ) {
+        return initial
+      }
+      if (windows.fallbackStartWindowToMs > windows.startWindowToMs) {
+        return queryWindowForCode(code, windows.startWindowFromMs, windows.fallbackStartWindowToMs)
+      }
+      return initial
+    }
+
+    val startForwardLogs = queryStartWindowWithFallback(TuyaDataUtils.CODE_FORWARD_ENERGY)
+    val endForwardLogs =
+      queryWindowForCode(
+        code = TuyaDataUtils.CODE_FORWARD_ENERGY,
+        startMs = windows.endWindowFromMs,
+        endMs = windows.endWindowToMs,
+      )
+    val startReverseLogs = queryStartWindowWithFallback(TuyaDataUtils.CODE_REVERSE_ENERGY)
+    val endReverseLogs =
+      queryWindowForCode(
+        code = TuyaDataUtils.CODE_REVERSE_ENERGY,
+        startMs = windows.endWindowFromMs,
+        endMs = windows.endWindowToMs,
+      )
+
+    val todayIso =
+      SimpleDateFormat("yyyy-MM-dd", Locale.US)
+        .apply { timeZone = java.util.TimeZone.getTimeZone(TuyaDataUtils.SAO_PAULO_TZ_ID) }
+        .format(Date(nowMillis))
+    val isToday = dateIso == todayIso
+    val fallbackEndForwardRaw =
+      if (isToday) todayRealtime?.forwardEnergyTotalKwh?.takeIf { it > 0.0 }?.times(100.0)
+      else null
+    val fallbackEndReverseRaw =
+      if (isToday) todayRealtime?.reverseEnergyTotalKwh?.takeIf { it > 0.0 }?.times(100.0)
+      else null
+
+    return TuyaDataUtils.computeDailyTotalsFromSeparateLogs(
+      dateIso = dateIso,
+      startForwardLogs = startForwardLogs,
+      endForwardLogs = endForwardLogs,
+      startReverseLogs = startReverseLogs,
+      endReverseLogs = endReverseLogs,
+      fallbackEndForwardRaw = fallbackEndForwardRaw,
+      fallbackEndReverseRaw = fallbackEndReverseRaw,
+    )
+  }
+
+  private suspend fun fetchTuyaRealtimeAndRecentDays(
+    credentials: SolarCredentials,
+    daysCount: Int,
+    nowMillis: Long,
+    includeRealtime: Boolean = true,
+  ): TuyaFetchOutcome {
+    return try {
+      val realtime = if (includeRealtime) fetchTuyaRealtime(credentials, nowMillis) else null
+      val dates = TuyaDataUtils.recentDateList(daysCount = daysCount, nowMillis = nowMillis)
+      val totalsMap = LinkedHashMap<String, TuyaDailyTotals>()
+      for (dateIso in dates) {
+        val dayTotals =
+          runCatching {
+              fetchTuyaDayTotals(
+                credentials = credentials,
+                dateIso = dateIso,
+                nowMillis = nowMillis,
+                todayRealtime = realtime,
+              )
+            }
+            .getOrNull()
+        if (dayTotals != null) {
+          totalsMap[dateIso] = dayTotals
+        }
+      }
+      TuyaFetchOutcome.Success(
+        realtime = realtime,
+        dailyTotals = totalsMap,
+      )
+    } catch (ce: CancellationException) {
+      throw ce
+    } catch (e: TuyaApiException) {
+      TuyaFetchOutcome.Error(message = "Tuya: ${e.message}", diagnosticDetails = e.diagnostic)
+    } catch (e: Exception) {
+      TuyaFetchOutcome.Error(
+        message = "Tuya: ${e.message ?: e::class.java.simpleName}",
+        diagnosticDetails = "[Tuya] Exception: ${e::class.java.simpleName} ${e.message}",
+      )
+    }
+  }
+
   companion object {
+    fun buildLivoltekMonthBounds(yearMonth: String): Pair<String, String> {
+      val parts = yearMonth.split("-")
+      val cal = Calendar.getInstance()
+      val y = parts.getOrNull(0)?.toIntOrNull() ?: cal.get(Calendar.YEAR)
+      val m = (parts.getOrNull(1)?.toIntOrNull() ?: (cal.get(Calendar.MONTH) + 1)).coerceIn(1, 12)
+      cal.clear()
+      cal.set(y, m - 1, 1)
+      val lastDay = cal.getActualMaximum(Calendar.DAY_OF_MONTH)
+      val ymPadded = "${y.toString().padStart(4, '0')}-${m.toString().padStart(2, '0')}"
+      val lastDayPadded = lastDay.toString().padStart(2, '0')
+      return "$ymPadded-01 00:00:00" to "$ymPadded-$lastDayPadded 00:00:00"
+    }
     const val INITIAL_BACKFILL_START_YEAR = 2022
+    const val TUYA_BACKFILL_DAYS = 7
     private const val HYXI_PUBLIC_KEY_EXPIRED_CODE = "B000009"
     private const val HYXI_AUTH_NOT_LOGIN_CODE = "AUTH_NOT_LOGIN"
     private const val HYXI_TOO_MANY_LOGINS_CODE = "MP100011"
